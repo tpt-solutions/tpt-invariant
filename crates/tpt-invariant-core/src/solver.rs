@@ -66,6 +66,8 @@ pub enum BvOp {
     Add,
     /// Subtraction modulo `2^width`.
     Sub,
+    /// Multiplication modulo `2^width`.
+    Mul,
 }
 
 /// A bit-vector term of fixed width.
@@ -266,6 +268,7 @@ pub fn eval_expr(expr: &BvExpr, env: &BTreeMap<u32, u128>) -> u128 {
                 BvOp::Xor => a ^ b,
                 BvOp::Add => a.wrapping_add(b) & m,
                 BvOp::Sub => a.wrapping_sub(b) & m,
+                BvOp::Mul => a.wrapping_mul(b) & m,
             }
         }
         BvExpr::Shl { arg, amount } => {
@@ -450,9 +453,16 @@ impl<'a> Translator<'a> {
                     BvExpr::Lshr { arg, amount }
                 })
             }
-            BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                unsupported(format!("the operator `{}`", op.symbol()))
+            BinOp::Mul => {
+                let a = self.int(l, Some(ty))?.0;
+                let b = self.int(r, Some(ty))?.0;
+                Ok(BvExpr::Bin {
+                    op: BvOp::Mul,
+                    lhs: Box::new(a),
+                    rhs: Box::new(b),
+                })
             }
+            BinOp::Div | BinOp::Rem => unsupported(format!("the operator `{}`", op.symbol())),
             _ => unsupported(format!("the operator `{}` on integers", op.symbol())),
         }
     }
@@ -542,10 +552,13 @@ impl<'a> Translator<'a> {
     fn overflow(&self, op: BinOp, ty: IntTy, l: &Term, r: &Term) -> Result<Formula, Unsupported> {
         let (a, _) = self.int(l, Some(ty))?;
         let (b, _) = self.int(r, Some(ty))?;
+        if op == BinOp::Mul {
+            return Ok(mul_overflow(a, b, ty));
+        }
         let (bin, signed) = match op {
             BinOp::Add => (BvOp::Add, ty.is_signed()),
             BinOp::Sub => (BvOp::Sub, ty.is_signed()),
-            _ => return unsupported("overflow of multiplication"),
+            _ => return unsupported("this overflow check"),
         };
         let sum = BvExpr::Bin {
             op: bin,
@@ -570,6 +583,59 @@ impl<'a> Translator<'a> {
                 Formula::Not(Box::new(Formula::Eq(sign_bit(sum), sign_bit(a)))),
             ]),
         })
+    }
+}
+
+/// Whether `a * b` leaves the range of `ty`. The product of two `w`-bit values
+/// is exact in `2w` bits, and the result fits exactly when the high bits of that
+/// product carry no information. Unsigned: the high `w` bits are zero. Signed:
+/// bits `w-1..2w` are all equal, which makes the product a `w`-bit signed value.
+fn mul_overflow(a: BvExpr, b: BvExpr, ty: IntTy) -> Formula {
+    let w = bits_u8(ty);
+    let wide = 2 * w;
+    let (ea, eb) = (
+        BvExpr::Extend {
+            arg: Box::new(a),
+            width: wide,
+            signed: ty.is_signed(),
+        },
+        BvExpr::Extend {
+            arg: Box::new(b),
+            width: wide,
+            signed: ty.is_signed(),
+        },
+    );
+    let product = BvExpr::Bin {
+        op: BvOp::Mul,
+        lhs: Box::new(ea),
+        rhs: Box::new(eb),
+    };
+    if ty.is_signed() {
+        let high = BvExpr::Extract {
+            arg: Box::new(product),
+            hi: wide - 1,
+            lo: w - 1,
+        };
+        let zeros = BvExpr::Const {
+            width: w + 1,
+            value: 0,
+        };
+        let ones = BvExpr::Const {
+            width: w + 1,
+            value: mask(w + 1),
+        };
+        Formula::Not(Box::new(Formula::Or(vec![
+            Formula::Eq(high.clone(), zeros),
+            Formula::Eq(high, ones),
+        ])))
+    } else {
+        let high = BvExpr::Extract {
+            arg: Box::new(product),
+            hi: wide - 1,
+            lo: w,
+        };
+        let zeros = BvExpr::Const { width: w, value: 0 };
+        Formula::Not(Box::new(Formula::Eq(high, zeros)))
     }
 }
 
@@ -811,12 +877,15 @@ mod tests {
     }
 
     #[test]
-    fn query_for_multiplication_is_unsupported() {
-        let body = lower_src("fn m(x: u8) -> u8 { x * 2 }");
-        let types = infer_types(&body).expect("types infer");
-        let set = generate_vcs(&body, &Options::default()).expect("supported");
-        let err = vc_query(&types, &set.vcs[0]).expect_err("mul is not translated");
-        assert!(err.0.contains("multiplication"));
+    fn translation_agrees_on_multiplication() {
+        assert_translation_agrees(
+            "fn m(x: u8, y: u8) -> u8 { x * y }",
+            &[ints(0, 255), ints(0, 255)],
+        );
+        assert_translation_agrees(
+            "fn m(x: i8, y: i8) -> i8 { x * y }",
+            &[ints(-128, 127), ints(-128, 127)],
+        );
     }
 
     fn check_program(src: &str, opts: &Options) -> Outcome<Assignment> {

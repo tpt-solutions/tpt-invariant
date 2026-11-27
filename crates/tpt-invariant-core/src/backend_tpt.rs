@@ -138,6 +138,7 @@ impl Lowering {
                     BvOp::Xor => BvTerm::xor(l, r),
                     BvOp::Add => BvTerm::add(l, r),
                     BvOp::Sub => BvTerm::sub(l, r),
+                    BvOp::Mul => BvTerm::mul(l, r),
                 };
                 built.map_or_else(|| fail("this binary operation"), Ok)
             }
@@ -335,5 +336,26 @@ mod tests {
     #[test]
     fn widening_casts_are_decided() {
         assert_eq!(verdict("fn c(x: i8) -> i64 { x as i64 }"), Verdict::Proven);
+    }
+
+    #[test]
+    fn decides_64_bit_multiplication_overflow() {
+        match verdict("fn m(x: u64, y: u64) -> u64 { x * y }") {
+            Verdict::Counterexample { vc, witness } => {
+                assert!(vc.contains("`*`"), "{vc}");
+                assert_eq!(witness.len(), 2);
+            }
+            other => panic!("expected overflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn proves_a_64_bit_product_when_its_operands_are_small() {
+        assert_eq!(
+            verdict(
+                "#[requires(x < 16)] #[requires(y < 16)] fn m(x: u64, y: u64) -> u64 { x * y }"
+            ),
+            Verdict::Proven
+        );
     }
 }
