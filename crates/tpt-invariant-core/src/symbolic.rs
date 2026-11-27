@@ -55,6 +55,8 @@ pub enum Term {
     Ite(Box<Term>, Box<Term>, Box<Term>),
     /// The value reduced to the range of the type (wrapping).
     Wrap(IntTy, Box<Term>),
+    /// Whether the exact result of `l op r` is outside the range of the type.
+    Overflow(BinOp, IntTy, Box<Term>, Box<Term>),
 }
 
 /// Closed terms fold to a literal. Other terms are kept.
@@ -98,6 +100,13 @@ impl Term {
         }
     }
 
+    /// Whether `l op r`, computed exactly, leaves the range of `ty`. Only
+    /// `+`, `-` and `*` are meaningful here.
+    #[must_use]
+    pub fn overflow(op: BinOp, ty: IntTy, l: Term, r: Term) -> Term {
+        simplify(Term::Overflow(op, ty, Box::new(l), Box::new(r)))
+    }
+
     /// The term reduced to `ty`, folded when closed.
     #[must_use]
     pub fn wrap(ty: IntTy, arg: Term) -> Term {
@@ -122,6 +131,13 @@ impl Term {
                 Val::Bool(true) => a.eval(env),
                 Val::Bool(false) => b.eval(env),
                 Val::Int(_) => None,
+            },
+            Term::Overflow(op, ty, l, r) => match bin_val(*op, l.eval(env)?, r.eval(env)?)? {
+                Val::Int(x) => {
+                    let (min, max) = int_range(*ty);
+                    Some(Val::Bool(x < min || x > max))
+                }
+                Val::Bool(_) => None,
             },
             Term::Wrap(ty, arg) => match arg.eval(env)? {
                 Val::Int(x) => Some(Val::Int(wrap(*ty, x))),
@@ -529,6 +545,7 @@ impl Explorer<'_> {
                 }
             }
             Terminator::Return(_) | Terminator::Panic => self.end_path(),
+            Terminator::Infeasible => Ok(()),
             Terminator::Unreachable => {
                 self.vc(VcKind::Unreachable, &st, Term::Lit(Val::Bool(false)));
                 self.end_path()
@@ -618,11 +635,12 @@ impl Explorer<'_> {
             Rvalue::Unary { op: UnOp::Neg, arg } => {
                 let ty = self.int_of(dst)?;
                 let a = Self::operand(*arg, st)?;
-                let (min, _) = int_range(ty);
+                // `-a` overflows exactly when `0 - a` does.
+                let overflow = Term::overflow(BinOp::Sub, ty, Term::Lit(Val::Int(0)), a.clone());
                 self.vc(
                     VcKind::Overflow { op: "-".into(), ty },
                     st,
-                    Term::bin(BinOp::Ne, a.clone(), Term::Lit(Val::Int(min))),
+                    Term::un(UnOp::Not, overflow),
                 );
                 Ok(Term::un(UnOp::Neg, a))
             }
@@ -664,16 +682,16 @@ impl Explorer<'_> {
         st: &State,
     ) -> Result<Term, Unsupported> {
         let sym = op.symbol().to_owned();
-        let (min, max) = int_range(ty);
+        let (min, _) = int_range(ty);
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                let result = Term::bin(op, l, r);
-                let in_range = Term::and(
-                    Term::bin(BinOp::Ge, result.clone(), Term::Lit(Val::Int(min))),
-                    Term::bin(BinOp::Le, result.clone(), Term::Lit(Val::Int(max))),
+                let overflow = Term::overflow(op, ty, l.clone(), r.clone());
+                self.vc(
+                    VcKind::Overflow { op: sym, ty },
+                    st,
+                    Term::un(UnOp::Not, overflow),
                 );
-                self.vc(VcKind::Overflow { op: sym, ty }, st, in_range);
-                Ok(result)
+                Ok(Term::bin(op, l, r))
             }
             BinOp::Div | BinOp::Rem => {
                 self.vc(
@@ -732,14 +750,15 @@ impl Explorer<'_> {
         match name {
             "abs" => {
                 let ty = self.int_of(dst)?;
-                let (min, _) = int_range(ty);
+                // `abs` overflows exactly when `0 - a` does, that is at MIN.
+                let overflow = Term::overflow(BinOp::Sub, ty, Term::Lit(Val::Int(0)), a.clone());
                 self.vc(
                     VcKind::Overflow {
                         op: "abs".into(),
                         ty,
                     },
                     st,
-                    Term::bin(BinOp::Ne, a.clone(), Term::Lit(Val::Int(min))),
+                    Term::un(UnOp::Not, overflow),
                 );
                 Ok(Term::ite(
                     Term::bin(BinOp::Lt, a.clone(), Term::Lit(Val::Int(0))),
@@ -798,6 +817,7 @@ mod tests {
     enum Run {
         Returned(Option<Val>),
         Failed(String),
+        Infeasible,
     }
 
     fn value(store: &[Option<Val>], op: Operand) -> Val {
@@ -982,6 +1002,7 @@ mod tests {
                 }
                 Terminator::Panic => return Run::Failed("panic".into()),
                 Terminator::Unreachable => return Run::Failed("unreachable".into()),
+                Terminator::Infeasible => return Run::Infeasible,
             }
         }
         panic!("the concrete run did not terminate");

@@ -71,11 +71,39 @@ pub fn lower_fn(item: &syn::ItemFn) -> syn::Result<Body> {
         params.push(id);
     }
 
+    let (requires, ensures) = contract_exprs(&item.attrs)?;
+    builder.ret_ty = ret_ty;
+    builder.ensures = ensures;
+    for req in &requires {
+        builder.assume(req)?;
+    }
+
     let value = builder.lower_block_value(&item.block)?;
     // A unit function has no return value, even if its tail expression yields one.
     let value = if ret_ty.is_some() { value } else { None };
-    builder.terminate(Terminator::Return(value));
+    builder.finish_return(value)?;
     Ok(builder.finish(sig.ident.to_string(), params, ret_ty))
+}
+
+/// The `requires` and `ensures` expressions of an item, in source order.
+///
+/// # Errors
+///
+/// Returns a syntax error when a contract attribute is not one expression.
+pub fn contract_exprs(attrs: &[syn::Attribute]) -> syn::Result<(Vec<Expr>, Vec<Expr>)> {
+    let mut requires = Vec::new();
+    let mut ensures = Vec::new();
+    for attr in attrs {
+        let Some(name) = attr.path().segments.last().map(|seg| seg.ident.to_string()) else {
+            continue;
+        };
+        match name.as_str() {
+            "requires" => requires.push(attr.parse_args::<Expr>()?),
+            "ensures" => ensures.push(attr.parse_args::<Expr>()?),
+            _ => {}
+        }
+    }
+    Ok((requires, ensures))
 }
 
 /// Finds the functions in `items` (and in inline `mod` blocks) that carry
@@ -221,6 +249,10 @@ struct Builder {
     scopes: Vec<Vec<(String, LocalId)>>,
     /// The enclosing loops, innermost last.
     loops: Vec<LoopCtx>,
+    /// The return type, which `result` in an `ensures` clause has.
+    ret_ty: Option<Ty>,
+    /// The `ensures` clauses, checked at every return point.
+    ensures: Vec<Expr>,
 }
 
 /// Jump targets of one enclosing loop.
@@ -251,6 +283,8 @@ impl Builder {
             cur: BlockId(0),
             scopes: vec![Vec::new()],
             loops: Vec::new(),
+            ret_ty: None,
+            ensures: Vec::new(),
         };
         builder.new_block(); // the entry block, BlockId(0)
         builder
@@ -312,6 +346,51 @@ impl Builder {
 
     fn switch_to(&mut self, bb: BlockId) {
         self.cur = bb;
+    }
+
+    /// Assumes `expr` holds. The path where it fails is `Infeasible`, which is
+    /// not a failure. Lowering continues on the path where it holds.
+    fn assume(&mut self, expr: &Expr) -> syn::Result<()> {
+        let cond = self.lower_value(expr)?;
+        let holds = self.new_block();
+        let excluded = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond,
+            then_bb: holds,
+            else_bb: excluded,
+        });
+        self.blocks[excluded.0].term = Some(Terminator::Infeasible);
+        self.switch_to(holds);
+        Ok(())
+    }
+
+    /// Returns `value` from the current point. Each `ensures` clause is
+    /// asserted first, with `result` bound to the value.
+    fn finish_return(&mut self, value: Option<Operand>) -> syn::Result<()> {
+        if self.ensures.is_empty() {
+            self.terminate(Terminator::Return(value));
+            return Ok(());
+        }
+        let ensures = self.ensures.clone();
+        self.push_scope();
+        if let (Some(op), Some(ty)) = (value, self.ret_ty) {
+            let result = self.new_local("result".to_owned(), Some(ty), LocalKind::User);
+            self.emit(Statement::Assign {
+                dst: result,
+                rvalue: Rvalue::Use(op),
+            });
+            self.bind("result".to_owned(), result);
+        }
+        for expr in &ensures {
+            let cond = self.lower_value(expr)?;
+            self.emit(Statement::Assert {
+                cond,
+                text: format!("ensures {}", expr.to_token_stream()),
+            });
+        }
+        self.pop_scope();
+        self.terminate(Terminator::Return(value));
+        Ok(())
     }
 
     /// After a `return`, code that follows is unreachable. It goes into a
@@ -478,7 +557,7 @@ impl Builder {
                     Some(expr) => self.lower_expr(expr)?,
                     None => None,
                 };
-                self.terminate(Terminator::Return(value));
+                self.finish_return(value)?;
                 self.switch_to_dead_block();
                 Ok(None)
             }
@@ -1428,6 +1507,38 @@ mod tests {
     fn rejects_unknown_methods_and_non_scalar_casts() {
         assert!(rejection("fn f(x: u8) -> u32 { x as String }").contains("this type"));
         assert!(rejection("fn f(x: i32) -> i32 { x.pow(2) }").contains("`pow`"));
+    }
+
+    #[test]
+    fn requires_excludes_the_failing_path() {
+        let body = lower_ok("#[requires(x > 0)] fn f(x: i32) -> i32 { x }");
+        let infeasible = body
+            .blocks
+            .iter()
+            .filter(|block| block.term == Terminator::Infeasible)
+            .count();
+        assert_eq!(infeasible, 1);
+    }
+
+    #[test]
+    fn ensures_is_asserted_at_every_return_point() {
+        let body =
+            lower_ok("#[ensures(result > 0)] fn f(x: i32) -> i32 { if x > 0 { return x; } 1 }");
+        let postconditions = body
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter(|stmt| matches!(stmt, Statement::Assert { text, .. } if text.starts_with("ensures")))
+            .count();
+        // One assertion at the early `return`, one at the tail.
+        assert_eq!(postconditions, 2);
+    }
+
+    #[test]
+    fn ensures_cannot_name_an_unknown_result_in_unit_functions() {
+        let item: syn::ItemFn =
+            syn::parse_str("#[ensures(result > 0)] fn f() {}").expect("test source parses");
+        assert!(lower_fn(&item).is_err());
     }
 
     #[test]

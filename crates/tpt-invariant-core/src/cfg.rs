@@ -361,6 +361,9 @@ pub enum Terminator {
     /// The path ends in a panic. Reaching it is a failure. The preceding
     /// `Assert` with a `false` condition is what the verifier reports.
     Panic,
+    /// The path is excluded by a `requires` clause. It is not a failure, so
+    /// the verifier ignores it.
+    Infeasible,
     /// Never reached. Used only for blocks that lowering left without a
     /// terminator, or for `match` fallthrough that Rust's exhaustiveness check
     /// rules out.
@@ -409,7 +412,10 @@ impl Body {
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => vec![*then_bb, *else_bb],
-            Terminator::Return(_) | Terminator::Panic | Terminator::Unreachable => Vec::new(),
+            Terminator::Return(_)
+            | Terminator::Panic
+            | Terminator::Unreachable
+            | Terminator::Infeasible => Vec::new(),
         }
     }
 
@@ -443,7 +449,10 @@ impl Body {
                     let _ = writeln!(out, "    bb{i} -> bb{} [label=\"true\"];", then_bb.0);
                     let _ = writeln!(out, "    bb{i} -> bb{} [label=\"false\"];", else_bb.0);
                 }
-                Terminator::Return(_) | Terminator::Panic | Terminator::Unreachable => {}
+                Terminator::Return(_)
+                | Terminator::Panic
+                | Terminator::Unreachable
+                | Terminator::Infeasible => {}
             }
         }
         out.push_str("}\n");
@@ -506,6 +515,7 @@ impl Body {
             Terminator::Return(Some(op)) => format!("return {}", self.fmt_operand(op)),
             Terminator::Return(None) => "return".to_owned(),
             Terminator::Panic => "panic".to_owned(),
+            Terminator::Infeasible => "infeasible".to_owned(),
             Terminator::Unreachable => "unreachable".to_owned(),
         }
     }
