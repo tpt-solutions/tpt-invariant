@@ -16,3 +16,4 @@ pub mod lower;
 pub mod solver;
 pub mod source;
 pub mod symbolic;
+pub mod verify;
