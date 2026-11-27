@@ -335,6 +335,8 @@ version = "0.1.0"
 dependencies = [
  "quote",
  "syn 2.0.119",
+ "tpt-solver-check",
+ "tpt-solver-core",
 ]
 
 [[package]]
@@ -346,6 +348,17 @@ dependencies = [
  "syn 2.0.119",
  "trybuild",
 ]
+
+[[package]]
+name = "tpt-solver-check"
+version = "0.1.0"
+dependencies = [
+ "tpt-solver-core",
+]
+
+[[package]]
+name = "tpt-solver-core"
+version = "0.1.0"
 
 [[package]]
 name = "trybuild"

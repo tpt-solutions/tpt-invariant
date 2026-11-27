@@ -11,6 +11,8 @@
 //! and loading a crate's module tree ([`source`]).
 //! [`symbolic`] and [`solver`] are still skeletons; each documents what remains.
 
+#[cfg(feature = "tpt-solver")]
+pub mod backend_tpt;
 pub mod cfg;
 pub mod lower;
 pub mod solver;

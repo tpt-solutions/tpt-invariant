@@ -12,11 +12,18 @@ repository.workspace = true
 homepage.workspace = true
 readme = "../../README.md"
 
-# tpt-solver is not yet pinned; see todo.md Phase 7.
+# The tpt-solver backend is optional. It uses the sibling checkout, so it is
+# not pinned yet; see todo.md Phase 7.
+
+[features]
+default = []
+tpt-solver = ["dep:tpt-solver-core", "dep:tpt-solver-check"]
 
 [dependencies]
 quote.workspace = true
 syn.workspace = true
+tpt-solver-core = { path = "../../../tpt-solver/tpt-solver-core", optional = true }
+tpt-solver-check = { path = "../../../tpt-solver/tpt-solver-check", optional = true }
 
 [lints]
 workspace = true
