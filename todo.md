@@ -36,19 +36,21 @@ Maintainer: Phillip / TPT Solutions · License: MIT OR Apache-2.0 · Spec: `spec
 ## Phase 1 — tpt-solver: CDCL SAT core
 - [ ] Review the current tpt-solver architecture (QF_LRA) and plan the DPLL(T) refactor
 - [ ] Define the theory-solver trait (assert, propagate, check, explain/conflict, backtrack)
-- [ ] CNF representation and Tseitin transform for the boolean skeleton (`&&`, `||`, `!`, ite)
-- [ ] CDCL core: unit propagation (2-watched literals)
-- [ ] Conflict analysis (1-UIP) and clause learning
-- [ ] Non-chronological backjumping
-- [ ] Decision heuristic (VSIDS) and phase saving
-- [ ] Restarts (Luby or glucose-style) and learned-clause deletion
+- [x] CNF representation and Tseitin transform for the boolean skeleton (`&&`, `||`, `!`, ite) — `tpt-solver/src/parsers/smtlib2.rs` `Script::to_cnf`
+- [x] CDCL core: unit propagation (2-watched literals) — `tpt-solver-core/src/sat.rs`
+- [x] Conflict analysis (1-UIP) and clause learning — `sat.rs` `analyze`
+- [x] Non-chronological backjumping — `sat.rs` `analyze` returns the backjump level; `cancel_until`
+- [x] Decision heuristic (VSIDS) and phase saving — `sat.rs` `bump_var_activity`, `polarity`
+- [~] Restarts and learned-clause deletion: deletion (`reduce_db`) done; restarts are geometric (×1.5), not Luby or glucose-style
 - [ ] Incremental solving: push/pop or assumptions
 - [ ] Integrate existing QF_LRA solver as a theory under DPLL(T)
-- [ ] Unit tests + DIMACS benchmark suite
-- [ ] Differential-test against a reference SAT solver
-- [ ] Timeout / resource-limit support (wall clock + conflict budget)
+- [x] Unit tests + DIMACS benchmark suite — unit and proptest tests in `sat.rs`; `bench/` corpus and runner. Official SAT-COMP run still open in tpt-solver's todo
+- [x] Differential-test against a reference SAT solver — `tpt-solver/src/reference.rs`, `differential.rs`
+- [x] Timeout / resource-limit support (wall clock + conflict budget) — `fuel.rs`, `cancel.rs`, `api.rs` timeout
 
 ## Phase 2 — tpt-solver: QF_LIA
+
+_Checked against `tpt-solver` (local clone, master): no integer theory exists. `Int` is parsed and treated as real (`docs/src/formats.md`). All items below are open._
 - [ ] Integer variables and linear-constraint representation
 - [ ] Integer reasoning on top of simplex (branch & bound)
 - [ ] Cutting planes (Gomory) or equivalent
@@ -60,16 +62,16 @@ Maintainer: Phillip / TPT Solutions · License: MIT OR Apache-2.0 · Spec: `spec
 - [ ] Differential-test vs a reference solver (e.g. Z3 offline, for testing only)
 
 ## Phase 3 — tpt-solver: QF_BV
-- [ ] Bitvector term representation (widths 8/16/32/64/128, signed + unsigned)
-- [ ] Bit-blasting to CNF: add, sub, neg, comparisons
+- [~] Bitvector term representation (widths 8/16/32/64/128, signed + unsigned): widths 1..=128 now in `tpt-solver` branch `feat/bv-128` (uncommitted, not merged). No signed terms yet
+- [~] Bit-blasting to CNF: add, sub, neg, eq, unsigned `<` done; signed comparisons missing
 - [ ] Bit-blasting: mul, div, rem (signed + unsigned)
-- [ ] Bit-blasting: shifts, rotates, bitwise and/or/xor/not
-- [ ] Extract / concat / sign- and zero-extend
+- [~] Bit-blasting: bitwise and/or/xor done, constant shifts done; rotates and variable shifts missing; `not` not verified
+- [~] Extract / concat done; sign- and zero-extend not found in `bv.rs`
 - [ ] Overflow-detection predicates (add/sub/mul overflow, signed + unsigned)
 - [ ] Simplification / rewriting to shrink circuits
-- [ ] Model extraction for bitvectors
-- [ ] Tests against Rust integer semantics (wrapping, checked, shifts)
-- [ ] Define the public solver API: assert / check-sat / get-model / timeout
+- [x] Model extraction for bitvectors — word model is evaluated against the assertions (`bv.rs`)
+- [~] Tests against Rust integer semantics: `blast_bv_agrees_with_semantics` covers the ops that exist; none for the missing ops
+- [~] Public solver API: one-shot `solve_str` / `solve_file` with timeout. No incremental assert / check-sat / get-model
 - [ ] Publish a tpt-solver release with LIA + BV (version tag consumed by this project)
 
 ## Phase 4 — Macros crate (`tpt-invariant-macros`)
@@ -88,37 +90,37 @@ Maintainer: Phillip / TPT Solutions · License: MIT OR Apache-2.0 · Spec: `spec
 ## Phase 5 — Core: IR extraction & CFG (`cfg.rs`)
 - [x] Define IR types: blocks, statements, terminators, expressions, types (ints, bool)
 - [x] Locate verifiable functions in a source file / crate with syn (find fns carrying contracts) (free fns, incl. inline `mod`; `impl` methods pending)
-- [ ] Walk crate sources (`src/**`, module tree) from the CLI
-- [ ] Lower expressions: literals, vars, unary/binary ops, casts, method calls (`wrapping_*`, `checked_*`, `abs`, `min`, `max`)
+- [~] Walk crate sources (`src/**`, module tree): loader done in core (`source.rs`, follows `mod x;` with 2018 rules); CLI wiring pending
+- [x] Lower expressions: literals, vars, unary/binary ops, casts, method calls (`wrapping_*`, `abs`, `min`, `max`; `checked_*` not yet). Cast semantics wait on the source type (inference)
 - [x] Lower `let` bindings, assignment, compound assignment
 - [x] Lower `if` / `else`, `if let` (rejected or limited, with clear diagnostic)
 - [x] Lower `while` loops
 - [x] Lower `for` over integer ranges (`a..b`, `a..=b`)
-- [ ] Lower `loop` / `break` / `continue` / `return` / early `?`-less returns
-- [ ] Lower `match` on integers/bools into branch chains
-- [ ] Lower `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `unreachable!`, `panic!`
+- [x] Lower `loop` / `break` / `continue` / `return` / early `?`-less returns (unlabeled; `break` takes no value)
+- [x] Lower `match` on integers/bools into branch chains (literal, negative literal, `|`, `_`, binding, guards)
+- [x] Lower `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `unreachable!`, `panic!`
 - [ ] SSA conversion (phi nodes / versioned variables)
 - [ ] Function-call handling: contract-based abstraction + optional inlining
 - [x] Unsupported-construct detection with clear "not supported in MVP" diagnostics
 - [x] CFG unit tests + DOT dump for debugging
 
 ## Phase 6 — Core: symbolic execution & VC generation (`symbolic.rs`)
-- [ ] Symbolic expression type and typed symbolic store
-- [ ] Path-condition accumulation and branch forking / state merging
-- [ ] VC generation: `assert!` conditions
-- [ ] VC generation: arithmetic overflow / underflow (debug semantics)
-- [ ] VC generation: division / remainder by zero, `i32::MIN / -1`
-- [ ] VC generation: shift-amount range
-- [ ] VC generation: `ensures` at each return point (with `old()` snapshots)
-- [ ] Assume `requires` at function entry
+- [x] Symbolic expression type and typed symbolic store — `Term`, `Val`, `infer_types` (integers up to 64 bits)
+- [~] Path-condition accumulation and branch forking: forking done; state merging not done (paths are enumerated)
+- [x] VC generation: `assert!` conditions
+- [x] VC generation: arithmetic overflow / underflow (debug semantics) — `+ - *`, unary `-`, `abs`
+- [x] VC generation: division / remainder by zero, `i32::MIN / -1`
+- [x] VC generation: shift-amount range (`<<` discards out-of-width bits, as Rust does in debug)
+- [ ] VC generation: `ensures` at each return point (with `old()` snapshots) — needs contract parsing into the CFG
+- [ ] Assume `requires` at function entry — needs contract parsing into the CFG
 - [ ] Callee contracts: assert callee `requires`, assume callee `ensures`
-- [ ] FFI / external calls as uninterpreted functions returning arbitrary values
+- [ ] FFI / external calls as uninterpreted functions returning arbitrary values — calls are currently rejected as unsupported (sound)
 - [ ] Non-linear arithmetic detection (var * var) -> bound or flag for Tier 3
-- [ ] Source-span tracking on each VC for reporting
-- [ ] Unit tests on small programs (known-valid and known-buggy)
+- [~] Source-span tracking on each VC for reporting — VCs carry the assert text, not spans
+- [x] Unit tests on small programs (known-valid and known-buggy) — each VC set is checked against a concrete interpreter over the full input domain of small types
 
 ## Phase 7 — Solver integration (`solver.rs`)
-- [ ] Solver abstraction trait (so tpt-solver is swappable / mockable in tests)
+- [x] Solver abstraction trait (so tpt-solver is swappable / mockable in tests) — `solver.rs`, with `Outcome` and `UnknownReason`
 - [ ] Translate symbolic exprs -> tpt-solver constraints (BV for exact overflow, LIA where sound & faster)
 - [ ] Query: "Path ∧ ¬VC satisfiable?" -> UNSAT = proven, SAT = counterexample
 - [ ] Counterexample extraction and mapping back to source variable names
@@ -129,7 +131,7 @@ Maintainer: Phillip / TPT Solutions · License: MIT OR Apache-2.0 · Spec: `spec
 - [ ] Soundness tests: translation matches Rust integer semantics
 
 ## Phase 8 — The 3-tier Gate
-- [ ] Tier 1: bounded loop unrolling (default 50; k=10 quick pass under `--prove`)
+- [~] Tier 1: bounded loop unrolling (default 50; k=10 quick pass under `--prove`) — bounded exploration and truncation reporting in `symbolic.rs`; no verdict or CLI wiring yet
 - [ ] Early return on counterexample found
 - [ ] Tier 2: k-induction — base case (reuses bounded run)
 - [ ] Tier 2: inductive step with havoc of loop-modified variables

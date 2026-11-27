@@ -7,10 +7,12 @@
 //! 3. Symbolic execution and VC generation: [`symbolic`].
 //! 4. Solver integration: [`solver`].
 //!
-//! Done so far: the CFG IR and `syn` lowering for the MVP subset ([`lower`]).
+//! Done so far: the CFG IR and `syn` lowering for the MVP subset ([`lower`]),
+//! and loading a crate's module tree ([`source`]).
 //! [`symbolic`] and [`solver`] are still skeletons; each documents what remains.
 
 pub mod cfg;
 pub mod lower;
 pub mod solver;
+pub mod source;
 pub mod symbolic;

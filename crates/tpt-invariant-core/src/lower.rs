@@ -3,11 +3,14 @@
 //! The MVP subset: integer and `bool` parameters, `let` with an identifier or
 //! `_` pattern and an optional type, assignment and compound assignment to
 //! locals, `if` / `else` (including `else if`), short-circuit `&&` and `||`,
-//! `while`, `for` over `a..b` and `a..=b`, `return`, calls of free functions,
-//! the methods `abs`, `min`, `max`, `wrapping_add`, `wrapping_sub` and
-//! `wrapping_mul`, `assert!` and `debug_assert!`, and `invariant!(..)` inside a
-//! loop body. Anything else is rejected with a span-accurate
-//! "not supported in the MVP subset" error.
+//! `while`, `loop`, `for` over `a..b` and `a..=b`, unlabeled `break` and
+//! `continue`, `return`, `match` on integers and `bool` (literal, `|`, `_` and
+//! binding patterns, with guards), calls of free functions, the methods `abs`,
+//! `min`, `max`, `wrapping_add`, `wrapping_sub` and `wrapping_mul`, `assert!`,
+//! `assert_eq!`, `assert_ne!` (and their `debug_` forms), `panic!`,
+//! `unreachable!`, `as` casts between integers and `bool`, and `invariant!(..)`
+//! inside a loop body. Anything else is
+//! rejected with a span-accurate "not supported in the MVP subset" error.
 
 use std::fmt::Display;
 
@@ -123,6 +126,30 @@ fn is_plain_ident(ident: &PatIdent) -> bool {
     ident.by_ref.is_none() && ident.subpat.is_none()
 }
 
+/// A `match` arm that is a bare identifier binds the scrutinee. Constants are
+/// not supported, and Rust reads an uppercase name as a constant pattern, so
+/// such a name is rejected rather than read as a binding.
+fn check_binding_ident(ident: &PatIdent) -> syn::Result<()> {
+    if !is_plain_ident(ident) {
+        return unsupported(ident, "`ref` and `@` patterns");
+    }
+    if ident.ident.to_string().starts_with(char::is_uppercase) {
+        return unsupported(ident, "constant patterns");
+    }
+    Ok(())
+}
+
+/// The message arguments of an `assert!`-style macro, after the condition.
+/// Only a plain string literal is supported, since format arguments would
+/// need their own lowering.
+fn message_is_literal(rest: &[Expr]) -> bool {
+    match rest {
+        [] => true,
+        [Expr::Lit(lit)] => matches!(lit.lit, Lit::Str(_)),
+        _ => false,
+    }
+}
+
 fn local_name(path: &syn::ExprPath) -> Option<String> {
     if path.qself.is_some() {
         return None;
@@ -192,8 +219,21 @@ struct Builder {
     blocks: Vec<PendingBlock>,
     cur: BlockId,
     scopes: Vec<Vec<(String, LocalId)>>,
-    /// Header blocks of the enclosing loops, innermost last.
-    loop_headers: Vec<BlockId>,
+    /// The enclosing loops, innermost last.
+    loops: Vec<LoopCtx>,
+}
+
+/// Jump targets of one enclosing loop.
+#[derive(Clone, Copy)]
+struct LoopCtx {
+    /// The loop header. `invariant!` attaches here.
+    header: BlockId,
+    /// Target of `continue`. For `for` loops this is the latch, not the header.
+    continue_bb: BlockId,
+    /// Target of `break`.
+    exit: BlockId,
+    /// Whether a `break` has targeted `exit`.
+    broke: bool,
 }
 
 #[derive(Default)]
@@ -210,7 +250,7 @@ impl Builder {
             blocks: Vec::new(),
             cur: BlockId(0),
             scopes: vec![Vec::new()],
-            loop_headers: Vec::new(),
+            loops: Vec::new(),
         };
         builder.new_block(); // the entry block, BlockId(0)
         builder
@@ -448,12 +488,12 @@ impl Builder {
                 self.lower_macro(&mac.mac)?;
                 Ok(None)
             }
-            Expr::Loop(_) => unsupported(expr, "`loop`"),
-            Expr::Match(_) => unsupported(expr, "`match`"),
-            Expr::Break(_) => unsupported(expr, "`break`"),
-            Expr::Continue(_) => unsupported(expr, "`continue`"),
+            Expr::Loop(loop_expr) => self.lower_loop(loop_expr),
+            Expr::Match(match_expr) => self.lower_match(match_expr),
+            Expr::Break(brk) => self.lower_break(brk),
+            Expr::Continue(cont) => self.lower_continue(cont),
             Expr::Let(_) => unsupported(expr, "`if let` and `while let`"),
-            Expr::Cast(_) => unsupported(expr, "`as` casts"),
+            Expr::Cast(cast) => self.lower_cast(cast),
             Expr::Index(_) => unsupported(expr, "indexing"),
             Expr::Field(_) => unsupported(expr, "field access"),
             Expr::Closure(_) => unsupported(expr, "closures"),
@@ -579,7 +619,62 @@ impl Builder {
         Ok((if_expr.else_branch.is_some() && has_value).then_some(Operand::Local(result)))
     }
 
+    /// `expr as T`. Only integer and `bool` targets pass `parse_ty`.
+    fn lower_cast(&mut self, cast: &syn::ExprCast) -> syn::Result<Option<Operand>> {
+        let to = parse_ty(&cast.ty)?;
+        let arg = self.lower_value(&cast.expr)?;
+        Ok(Some(Operand::Local(
+            self.assign_temp(Rvalue::Cast { arg, to }, Some(to)),
+        )))
+    }
+
+    /// `break` jumps to the innermost loop's exit and marks that it was used.
+    fn lower_break(&mut self, brk: &syn::ExprBreak) -> syn::Result<Option<Operand>> {
+        if brk.label.is_some() {
+            return unsupported(brk, "labeled `break`");
+        }
+        if brk.expr.is_some() {
+            return unsupported(brk, "`break` with a value");
+        }
+        let exit = match self.loops.last_mut() {
+            Some(ctx) => {
+                ctx.broke = true;
+                ctx.exit
+            }
+            None => return Err(err(brk, "`break` outside of a loop")),
+        };
+        self.goto(exit);
+        self.switch_to_dead_block();
+        Ok(None)
+    }
+
+    /// `continue` jumps to the innermost loop's continue target.
+    fn lower_continue(&mut self, cont: &syn::ExprContinue) -> syn::Result<Option<Operand>> {
+        if cont.label.is_some() {
+            return unsupported(cont, "labeled `continue`");
+        }
+        let target = match self.loops.last() {
+            Some(ctx) => ctx.continue_bb,
+            None => return Err(err(cont, "`continue` outside of a loop")),
+        };
+        self.goto(target);
+        self.switch_to_dead_block();
+        Ok(None)
+    }
+
+    /// Lowers a loop body with `ctx` as the innermost loop. Returns the context
+    /// as it stood at the end, so the caller can see whether `break` was used.
+    fn lower_loop_body(&mut self, ctx: LoopCtx, body: &syn::Block) -> syn::Result<LoopCtx> {
+        self.loops.push(ctx);
+        let lowered = self.lower_block_value(body);
+        let ctx = self.loops.pop().expect("the loop context was pushed above");
+        lowered.map(|_| ctx)
+    }
+
     fn lower_while(&mut self, while_expr: &syn::ExprWhile) -> syn::Result<Option<Operand>> {
+        if while_expr.label.is_some() {
+            return unsupported(while_expr, "labeled loops");
+        }
         let header = self.new_block();
         self.goto(header);
         self.switch_to(header);
@@ -593,13 +688,197 @@ impl Builder {
         });
 
         self.switch_to(body);
-        self.loop_headers.push(header);
-        self.lower_block_value(&while_expr.body)?;
-        self.loop_headers.pop();
+        let ctx = LoopCtx {
+            header,
+            continue_bb: header,
+            exit,
+            broke: false,
+        };
+        self.lower_loop_body(ctx, &while_expr.body)?;
         self.goto(header);
 
         self.switch_to(exit);
         Ok(None)
+    }
+
+    /// `loop { .. }`. Only unit-valued loops are supported, so `break` takes
+    /// no value.
+    fn lower_loop(&mut self, loop_expr: &syn::ExprLoop) -> syn::Result<Option<Operand>> {
+        if loop_expr.label.is_some() {
+            return unsupported(loop_expr, "labeled loops");
+        }
+        let header = self.new_block();
+        let exit = self.new_block();
+        self.goto(header);
+        self.switch_to(header);
+        let ctx = LoopCtx {
+            header,
+            continue_bb: header,
+            exit,
+            broke: false,
+        };
+        let ctx = self.lower_loop_body(ctx, &loop_expr.body)?;
+        self.goto(header);
+
+        if ctx.broke {
+            self.switch_to(exit);
+        } else {
+            // Without a `break`, nothing reaches the code after the loop.
+            self.switch_to_dead_block();
+        }
+        Ok(None)
+    }
+
+    /// `match` on integers and `bool`. Each arm tests its alternatives in
+    /// order. The first match runs the arm's guard, and then its body. A
+    /// failed test falls through to the next arm. Rust's exhaustiveness check
+    /// makes the fallthrough past the last arm unreachable.
+    fn lower_match(&mut self, match_expr: &syn::ExprMatch) -> syn::Result<Option<Operand>> {
+        let scrut_value = self.lower_value(&match_expr.expr)?;
+        let scrut = self.temp(None);
+        self.emit(Statement::Assign {
+            dst: scrut,
+            rvalue: Rvalue::Use(scrut_value),
+        });
+        let result = self.temp(None);
+        let join = self.new_block();
+        let mut has_value = false;
+
+        for arm in &match_expr.arms {
+            // A top-level binding matches anything. An `|` pattern lists its
+            // alternatives. Any other pattern is a single alternative.
+            let (alts, binding): (Vec<&Pat>, Option<String>) = match &arm.pat {
+                Pat::Or(or) => (or.cases.iter().collect(), None),
+                Pat::Ident(ident) => {
+                    check_binding_ident(ident)?;
+                    (Vec::new(), Some(ident.ident.to_string()))
+                }
+                other => (vec![other], None),
+            };
+
+            let guard_bb = self.new_block();
+            let mut always = alts.is_empty();
+            for alt in alts {
+                match self.lower_pat_test(alt, scrut)? {
+                    None => {
+                        always = true;
+                        break;
+                    }
+                    Some(cond) => {
+                        let next = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond,
+                            then_bb: guard_bb,
+                            else_bb: next,
+                        });
+                        self.switch_to(next);
+                    }
+                }
+            }
+            if always {
+                // The path that reached here matches. Later alternatives are
+                // unreachable, so the arm's failure block is a dead block.
+                self.goto(guard_bb);
+                let dead = self.new_block();
+                self.switch_to(dead);
+            }
+            let fail = self.cur;
+
+            self.switch_to(guard_bb);
+            let body_bb = self.new_block();
+            self.push_scope();
+            if let Some(name) = binding {
+                let var = self.new_local(name.clone(), None, LocalKind::User);
+                self.emit(Statement::Assign {
+                    dst: var,
+                    rvalue: Rvalue::Use(Operand::Local(scrut)),
+                });
+                self.bind(name, var);
+            }
+            match &arm.guard {
+                Some((_, guard)) => {
+                    let cond = self.lower_value(guard)?;
+                    self.terminate(Terminator::Branch {
+                        cond,
+                        then_bb: body_bb,
+                        else_bb: fail,
+                    });
+                }
+                None => self.goto(body_bb),
+            }
+
+            self.switch_to(body_bb);
+            if let Some(value) = self.lower_expr(&arm.body)? {
+                self.emit(Statement::Assign {
+                    dst: result,
+                    rvalue: Rvalue::Use(value),
+                });
+                has_value = true;
+            }
+            self.pop_scope();
+            self.goto(join);
+
+            self.switch_to(fail);
+        }
+
+        // Rust's exhaustiveness check rules out a value that matches no arm.
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(join);
+        Ok(has_value.then_some(Operand::Local(result)))
+    }
+
+    /// The test for one `match` alternative against the scrutinee `scrut`.
+    /// Returns `None` when the alternative always matches (a wildcard).
+    fn lower_pat_test(&mut self, pat: &Pat, scrut: LocalId) -> syn::Result<Option<Operand>> {
+        match pat {
+            Pat::Wild(_) => Ok(None),
+            Pat::Lit(lit) => {
+                let value = self.lower_pattern_literal(lit)?;
+                Ok(Some(Operand::Local(self.assign_temp(
+                    Rvalue::Binary {
+                        op: BinOp::Eq,
+                        lhs: Operand::Local(scrut),
+                        rhs: value,
+                    },
+                    Some(Ty::Bool),
+                ))))
+            }
+            Pat::Ident(ident) => {
+                // A binding is only allowed as a whole arm pattern.
+                if is_plain_ident(ident) {
+                    unsupported(ident, "bindings inside `|` patterns")
+                } else {
+                    unsupported(ident, "this pattern")
+                }
+            }
+            other => unsupported(
+                other,
+                "this pattern (only literals, `_`, and `|` are supported)",
+            ),
+        }
+    }
+
+    /// A literal in a pattern: an integer (possibly negative) or a `bool`.
+    /// The sign is a separate negation, as in expressions.
+    fn lower_pattern_literal(&mut self, lit: &syn::ExprLit) -> syn::Result<Operand> {
+        match &lit.lit {
+            Lit::Int(int) => {
+                let text = int.to_string();
+                if let Some(magnitude) = text.strip_prefix('-') {
+                    let positive = syn::ExprLit {
+                        attrs: Vec::new(),
+                        lit: Lit::Int(syn::LitInt::new(magnitude, int.span())),
+                    };
+                    let arg = self.lower_value(&Expr::Lit(positive))?;
+                    return Ok(Operand::Local(
+                        self.assign_temp(Rvalue::Unary { op: UnOp::Neg, arg }, None),
+                    ));
+                }
+                self.lower_value(&Expr::Lit(lit.clone()))
+            }
+            Lit::Bool(_) => self.lower_value(&Expr::Lit(lit.clone())),
+            other => unsupported(other, "literals other than integers and `bool`"),
+        }
     }
 
     /// `for x in a..b` and `for x in a..=b`. The end bound is evaluated once,
@@ -666,9 +945,13 @@ impl Builder {
             });
             self.bind(name, var);
         }
-        self.loop_headers.push(header);
-        self.lower_block_value(&for_expr.body)?;
-        self.loop_headers.pop();
+        let ctx = LoopCtx {
+            header,
+            continue_bb: latch,
+            exit,
+            broke: false,
+        };
+        self.lower_loop_body(ctx, &for_expr.body)?;
         self.pop_scope();
         self.goto(latch);
 
@@ -762,12 +1045,7 @@ impl Builder {
                     return Err(err(mac, "`assert!` needs a condition"));
                 };
                 let rest: Vec<Expr> = args.collect();
-                let message_is_literal = match rest.as_slice() {
-                    [] => true,
-                    [Expr::Lit(lit)] => matches!(lit.lit, Lit::Str(_)),
-                    _ => false,
-                };
-                if !message_is_literal {
+                if !message_is_literal(&rest) {
                     return unsupported(mac, "`assert!` messages with format arguments");
                 }
                 let cond = self.lower_value(&cond_expr)?;
@@ -779,12 +1057,61 @@ impl Builder {
             }
             "invariant" => {
                 let inv: Expr = mac.parse_body()?;
-                let Some(&header) = self.loop_headers.last() else {
+                let Some(header) = self.loops.last().map(|ctx| ctx.header) else {
                     return Err(err(mac, "`invariant!` is only allowed inside a loop body"));
                 };
                 self.blocks[header.0]
                     .invariants
                     .push(inv.to_token_stream().to_string());
+                Ok(())
+            }
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
+                let args = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)?;
+                if args.len() < 2 {
+                    return Err(err(mac, format!("`{name}!` needs two arguments")));
+                }
+                let mut args = args.into_iter();
+                let (Some(lhs_expr), Some(rhs_expr)) = (args.next(), args.next()) else {
+                    unreachable!("two arguments were checked above")
+                };
+                let rest: Vec<Expr> = args.collect();
+                if !message_is_literal(&rest) {
+                    return unsupported(mac, format!("`{name}!` messages with format arguments"));
+                }
+                let op = if name.ends_with("eq") {
+                    BinOp::Eq
+                } else {
+                    BinOp::Ne
+                };
+                let lhs = self.lower_value(&lhs_expr)?;
+                let rhs = self.lower_value(&rhs_expr)?;
+                let cond = self.assign_temp(Rvalue::Binary { op, lhs, rhs }, Some(Ty::Bool));
+                self.emit(Statement::Assert {
+                    cond: Operand::Local(cond),
+                    text: format!(
+                        "{} {} {}",
+                        lhs_expr.to_token_stream(),
+                        op.symbol(),
+                        rhs_expr.to_token_stream()
+                    ),
+                });
+                Ok(())
+            }
+            "panic" | "unreachable" => {
+                // Format arguments are evaluated, so they are lowered for their
+                // overflow checks. A string literal is the message and is skipped.
+                let args = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)?;
+                for arg in &args {
+                    if !matches!(arg, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_))) {
+                        self.lower_value(arg)?;
+                    }
+                }
+                self.emit(Statement::Assert {
+                    cond: Operand::Const(Constant::Bool(false)),
+                    text: format!("{name}!()"),
+                });
+                self.terminate(Terminator::Panic);
+                self.switch_to_dead_block();
                 Ok(())
             }
             other => unsupported(mac, format!("the `{other}!` macro")),
@@ -947,17 +1274,130 @@ mod tests {
     }
 
     #[test]
-    fn rejects_loop_and_match() {
-        assert!(rejection("fn f() -> i32 { loop { return 1; } }").contains("`loop`"));
-        assert!(rejection("fn f(x: i32) -> i32 { match x { _ => 1 } }").contains("`match`"));
+    fn loop_with_break_exits_to_its_own_block() {
+        let body = lower_ok("fn f(mut n: u32) -> u32 { loop { if n == 0 { break; } n -= 1; } n }");
+        // The `break` is a Goto into the block that returns `n`.
+        let breaks_to_return = body.blocks.iter().any(|block| match block.term {
+            Terminator::Goto(target) => {
+                matches!(body.blocks[target.0].term, Terminator::Return(Some(_)))
+            }
+            _ => false,
+        });
+        assert!(breaks_to_return);
     }
 
     #[test]
-    fn rejects_break_and_if_let() {
-        assert!(rejection("fn f() { while true { break; } }").contains("`break`"));
+    fn continue_in_for_loop_targets_the_latch() {
+        let body = lower_ok(
+            "fn f(n: u32) -> u32 { let mut c = 0; for i in 0..n { if i == 2 { continue; } c += 1; } c }",
+        );
+        // The block that increments the hidden counter is the latch. A
+        // `continue` must jump to it, not to the header.
+        let is_increment = |stmt: &Statement| {
+            matches!(
+                stmt,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: BinOp::Add,
+                        rhs: Operand::Const(Constant::Int { value: 1, .. }),
+                        ..
+                    },
+                    ..
+                }
+            )
+        };
+        let latch = body
+            .blocks
+            .iter()
+            .position(|block| {
+                block.stmts.iter().any(is_increment) && matches!(block.term, Terminator::Goto(_))
+            })
+            .expect("the counter increment is in a block");
+        // The `if i == 2` then-block holds only the `continue`, so it jumps
+        // straight to the latch, bypassing the `if`'s join block.
+        let continue_jumps_to_latch = body.blocks.iter().any(|block| match block.term {
+            Terminator::Branch { then_bb, .. } => {
+                body.blocks[then_bb.0].term == Terminator::Goto(BlockId(latch))
+            }
+            _ => false,
+        });
+        assert!(continue_jumps_to_latch);
+    }
+
+    #[test]
+    fn match_lowers_to_a_test_chain() {
+        let body = lower_ok("fn f(x: i32) -> i32 { match x { 0 => 1, -1 | 1 => 2, n => n } }");
+        assert!(has_binop(&body, BinOp::Eq));
+        // `-1` is a negation of the literal `1`, not a negative constant.
+        let negates = body.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+            matches!(
+                stmt,
+                Statement::Assign {
+                    rvalue: Rvalue::Unary { op: UnOp::Neg, .. },
+                    ..
+                }
+            )
+        });
+        assert!(negates);
+        assert!(
+            body.blocks
+                .iter()
+                .any(|block| block.term == Terminator::Unreachable)
+        );
+        assert!(body.locals.iter().any(|local| local.name == "n"));
+    }
+
+    #[test]
+    fn match_guard_branches_to_body_or_next_arm() {
+        let body = lower_ok("fn f(x: u8) -> u8 { match x { n if n > 3 => n, _ => 0 } }");
+        assert!(
+            body.blocks
+                .iter()
+                .any(|block| matches!(block.term, Terminator::Branch { .. }))
+        );
+    }
+
+    #[test]
+    fn panic_and_failed_assert_eq_are_asserts() {
+        let body = lower_ok("fn f(x: i32) -> i32 { assert_eq!(x, 1); panic!(\"boom\"); }");
+        let asserts: Vec<&String> = body
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter_map(|stmt| match stmt {
+                Statement::Assert { text, .. } => Some(text),
+                Statement::Assign { .. } => None,
+            })
+            .collect();
+        assert_eq!(asserts.len(), 2);
+        assert!(asserts[0].contains("=="));
+        assert!(body.blocks.iter().any(|b| b.term == Terminator::Panic));
+    }
+
+    #[test]
+    fn rejects_break_outside_loop_and_if_let() {
+        assert!(rejection("fn f() { break; }").contains("outside of a loop"));
+        assert!(rejection("fn f() { continue; }").contains("outside of a loop"));
         assert!(
             rejection("fn f(x: i32) -> i32 { if let 1 = x { 1 } else { 2 } }").contains("`if let`")
         );
+    }
+
+    #[test]
+    fn rejects_unsupported_match_patterns() {
+        assert!(
+            rejection("fn f(x: i32) -> i32 { match x { 1..=5 => 1, _ => 0 } }")
+                .contains("this pattern")
+        );
+        assert!(
+            rejection("fn f(x: i32) -> i32 { match x { MAX => 1, _ => 0 } }")
+                .contains("constant patterns")
+        );
+    }
+
+    #[test]
+    fn rejects_break_with_value() {
+        assert!(rejection("fn f() -> u32 { loop { break 1; } }").contains("`break` with a value"));
     }
 
     #[test]
@@ -968,8 +1408,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_casts_and_unknown_methods() {
-        assert!(rejection("fn f(x: u8) -> u32 { x as u32 }").contains("`as` casts"));
+    fn casts_lower_to_a_typed_cast() {
+        let body = lower_ok("fn f(x: u8) -> u32 { x as u32 }");
+        let cast = body
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .find_map(|stmt| match stmt {
+                Statement::Assign {
+                    rvalue: Rvalue::Cast { to, .. },
+                    ..
+                } => Some(*to),
+                _ => None,
+            });
+        assert_eq!(cast, Some(Ty::Int(IntTy::U32)));
+    }
+
+    #[test]
+    fn rejects_unknown_methods_and_non_scalar_casts() {
+        assert!(rejection("fn f(x: u8) -> u32 { x as String }").contains("this type"));
         assert!(rejection("fn f(x: i32) -> i32 { x.pow(2) }").contains("`pow`"));
     }
 

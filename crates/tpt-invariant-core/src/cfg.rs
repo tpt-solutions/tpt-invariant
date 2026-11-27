@@ -304,6 +304,15 @@ pub enum Rvalue {
         /// The remaining arguments.
         args: Vec<Operand>,
     },
+    /// `arg as to`, between integer types and from `bool` to an integer type.
+    /// The source type is not recorded yet (inference is pending). The
+    /// semantics depend on it, so symbolic execution must resolve it.
+    Cast {
+        /// The value being converted.
+        arg: Operand,
+        /// The target type.
+        to: Ty,
+    },
     /// A call of a free function by name. The result is opaque. Contract-based
     /// abstraction is pending (todo.md, Phase 5).
     Call {
@@ -349,8 +358,12 @@ pub enum Terminator {
     },
     /// Return from the function, with the value when there is one.
     Return(Option<Operand>),
+    /// The path ends in a panic. Reaching it is a failure. The preceding
+    /// `Assert` with a `false` condition is what the verifier reports.
+    Panic,
     /// Never reached. Used only for blocks that lowering left without a
-    /// terminator, which should not happen.
+    /// terminator, or for `match` fallthrough that Rust's exhaustiveness check
+    /// rules out.
     Unreachable,
 }
 
@@ -396,7 +409,7 @@ impl Body {
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => vec![*then_bb, *else_bb],
-            Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+            Terminator::Return(_) | Terminator::Panic | Terminator::Unreachable => Vec::new(),
         }
     }
 
@@ -430,7 +443,7 @@ impl Body {
                     let _ = writeln!(out, "    bb{i} -> bb{} [label=\"true\"];", then_bb.0);
                     let _ = writeln!(out, "    bb{i} -> bb{} [label=\"false\"];", else_bb.0);
                 }
-                Terminator::Return(_) | Terminator::Unreachable => {}
+                Terminator::Return(_) | Terminator::Panic | Terminator::Unreachable => {}
             }
         }
         out.push_str("}\n");
@@ -468,6 +481,7 @@ impl Body {
             Rvalue::Method { name, recv, args } => {
                 format!("{}.{name}({})", self.fmt_operand(recv), self.fmt_args(args))
             }
+            Rvalue::Cast { arg, to } => format!("{} as {to}", self.fmt_operand(arg)),
             Rvalue::Call { func, args } => format!("{func}({})", self.fmt_args(args)),
         }
     }
@@ -491,6 +505,7 @@ impl Body {
             } => format!("branch {} ? {then_bb} : {else_bb}", self.fmt_operand(cond)),
             Terminator::Return(Some(op)) => format!("return {}", self.fmt_operand(op)),
             Terminator::Return(None) => "return".to_owned(),
+            Terminator::Panic => "panic".to_owned(),
             Terminator::Unreachable => "unreachable".to_owned(),
         }
     }
