@@ -98,6 +98,108 @@ fn fail<T>(what: &str) -> Result<T, String> {
     Err(format!("the engine has no {what}"))
 }
 
+/// The quotient or remainder of `a / b`, as a fresh variable constrained by
+/// the identity `a = q * b + r` in double width. The constraint applies where
+/// division is defined: a non-zero divisor, and for signed operands not
+/// `MIN / -1`. Elsewhere the VC for that condition is what fails, so the fresh
+/// value is never relied upon there.
+#[allow(clippy::many_single_char_names)]
+fn division_definition(
+    next: &mut u32,
+    a: &BvExpr,
+    b: &BvExpr,
+    signed: bool,
+    remainder: bool,
+) -> (BvExpr, Formula) {
+    let w = a.width();
+    let wide = 2 * w;
+    let mut fresh = |width: u8| {
+        let id = *next;
+        *next += 1;
+        BvExpr::Var { id, width }
+    };
+    let q = fresh(w);
+    let rm = fresh(w);
+    let zero = BvExpr::Const { width: w, value: 0 };
+
+    let mut guard = vec![Formula::Not(Box::new(Formula::Eq(b.clone(), zero.clone())))];
+    if signed {
+        let min = BvExpr::Const {
+            width: w,
+            value: 1u128 << (w - 1),
+        };
+        let minus_one = BvExpr::Const {
+            width: w,
+            value: all_ones(w),
+        };
+        guard.push(Formula::Not(Box::new(Formula::And(vec![
+            Formula::Eq(a.clone(), min),
+            Formula::Eq(b.clone(), minus_one),
+        ]))));
+    }
+
+    let widen = |e: BvExpr| BvExpr::Extend {
+        arg: Box::new(e),
+        width: wide,
+        signed,
+    };
+    let product = BvExpr::Bin {
+        op: BvOp::Add,
+        lhs: Box::new(BvExpr::Bin {
+            op: BvOp::Mul,
+            lhs: Box::new(widen(q.clone())),
+            rhs: Box::new(widen(b.clone())),
+        }),
+        rhs: Box::new(widen(rm.clone())),
+    };
+    let mut defining = vec![Formula::Eq(product, widen(a.clone()))];
+    if signed {
+        let sign = |e: BvExpr| BvExpr::Extract {
+            arg: Box::new(e),
+            hi: w - 1,
+            lo: w - 1,
+        };
+        // The remainder is zero or takes the dividend's sign.
+        defining.push(Formula::Or(vec![
+            Formula::Eq(rm.clone(), zero),
+            Formula::Eq(sign(rm.clone()), sign(a.clone())),
+        ]));
+        // |r| < |b|, measured in double width so that negation cannot wrap.
+        let abs_wide = |e: BvExpr| {
+            let x = widen(e);
+            let msb_wide = 1u128 << (wide - 1);
+            let negative = Formula::Ult(
+                BvExpr::Bin {
+                    op: BvOp::Xor,
+                    lhs: Box::new(x.clone()),
+                    rhs: Box::new(BvExpr::Const {
+                        width: wide,
+                        value: msb_wide,
+                    }),
+                },
+                BvExpr::Const {
+                    width: wide,
+                    value: msb_wide,
+                },
+            );
+            BvExpr::Ite {
+                cond: Box::new(negative),
+                then: Box::new(BvExpr::Neg(Box::new(x.clone()))),
+                els: Box::new(x),
+            }
+        };
+        defining.push(Formula::Ult(abs_wide(rm.clone()), abs_wide(b.clone())));
+    } else {
+        defining.push(Formula::Ult(rm.clone(), b.clone()));
+    }
+
+    let definition = Formula::Or(vec![
+        Formula::Not(Box::new(Formula::And(guard))),
+        Formula::And(defining),
+    ]);
+    (if remainder { rm } else { q }, definition)
+}
+
 fn all_ones(width: u8) -> u128 {
     if width >= 128 {
         u128::MAX
@@ -155,6 +257,18 @@ impl Lowering {
                 BvTerm::extract(a, *hi, *lo).map_or_else(|| fail("this extraction"), Ok)
             }
             BvExpr::Extend { arg, width, signed } => self.extend(arg, *width, *signed),
+            BvExpr::Div {
+                num,
+                den,
+                signed,
+                remainder,
+            } => {
+                let (result, definition) =
+                    division_definition(&mut self.next, num, den, *signed, *remainder);
+                let constraint = self.formula(&definition)?;
+                self.side.push(constraint);
+                self.expr(&result)
+            }
             BvExpr::Ite { cond, then, els } => {
                 let width = e.width();
                 let c = self.formula(cond)?;
@@ -354,6 +468,62 @@ mod tests {
         assert_eq!(
             verdict(
                 "#[requires(x < 16)] #[requires(y < 16)] fn m(x: u64, y: u64) -> u64 { x * y }"
+            ),
+            Verdict::Proven
+        );
+    }
+
+    #[test]
+    fn division_by_zero_is_a_counterexample_with_zero_divisor() {
+        match verdict("fn q(a: u8, b: u8) -> u8 { a / b }") {
+            Verdict::Counterexample { vc, witness } => {
+                assert!(vc.contains("division by zero"), "{vc}");
+                assert!(
+                    witness.contains(&("b".to_owned(), "0".to_owned())),
+                    "{witness:?}"
+                );
+            }
+            other => panic!("expected division by zero, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn proves_unsigned_quotient_and_remainder_properties() {
+        assert_eq!(
+            verdict(
+                "#[requires(b != 0)] #[ensures(result <= a)] fn q(a: u8, b: u8) -> u8 { a / b }"
+            ),
+            Verdict::Proven
+        );
+        assert_eq!(
+            verdict(
+                "#[requires(b != 0)] #[ensures(result < b)] fn r(a: u8, b: u8) -> u8 { a % b }"
+            ),
+            Verdict::Proven
+        );
+    }
+
+    #[test]
+    fn a_wrong_quotient_bound_is_a_counterexample() {
+        assert!(matches!(
+            verdict(
+                "#[requires(b != 0)] #[ensures(result < b)] fn q(a: u8, b: u8) -> u8 { a / b }"
+            ),
+            Verdict::Counterexample { .. }
+        ));
+    }
+
+    #[test]
+    fn proves_signed_division_facts() {
+        assert_eq!(
+            verdict(
+                "#[requires(b > 0)] #[ensures(result < b)] #[ensures(result > -b)] fn r(a: i8, b: i8) -> i8 { a % b }"
+            ),
+            Verdict::Proven
+        );
+        assert_eq!(
+            verdict(
+                "#[requires(a >= 0)] #[requires(b > 0)] #[ensures(result >= 0)] fn q(a: i8, b: i8) -> i8 { a / b }"
             ),
             Verdict::Proven
         );

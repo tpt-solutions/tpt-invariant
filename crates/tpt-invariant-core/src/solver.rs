@@ -132,6 +132,19 @@ pub enum BvExpr {
         /// Whether the operand is sign-extended.
         signed: bool,
     },
+    /// Quotient or remainder, truncating toward zero as Rust does. A zero
+    /// divisor is outside the operation, and its VC is what fails. Evaluation
+    /// returns zero there.
+    Div {
+        /// The dividend.
+        num: Box<BvExpr>,
+        /// The divisor.
+        den: Box<BvExpr>,
+        /// Whether the operands are signed.
+        signed: bool,
+        /// Whether the result is the remainder.
+        remainder: bool,
+    },
     /// `if cond then then else els`.
     Ite {
         /// The condition.
@@ -155,6 +168,7 @@ impl BvExpr {
                 arg.width()
             }
             Self::Bin { lhs, .. } => lhs.width(),
+            Self::Div { num, .. } => num.width(),
             Self::Extract { hi, lo, .. } => hi - lo + 1,
             Self::Ite { then, .. } => then.width(),
         }
@@ -215,6 +229,10 @@ fn collect_expr_vars(expr: &BvExpr, vars: &mut BTreeMap<u32, u8>) {
             collect_expr_vars(lhs, vars);
             collect_expr_vars(rhs, vars);
         }
+        BvExpr::Div { num, den, .. } => {
+            collect_expr_vars(num, vars);
+            collect_expr_vars(den, vars);
+        }
         BvExpr::Ite { cond, then, els } => {
             collect_formula_vars(cond, vars);
             collect_expr_vars(then, vars);
@@ -251,6 +269,7 @@ pub fn mask(width: u8) -> u128 {
 
 /// Evaluates a term under `env`. Variables missing from `env` read as 0.
 #[must_use]
+#[allow(clippy::many_single_char_names)]
 pub fn eval_expr(expr: &BvExpr, env: &BTreeMap<u32, u128>) -> u128 {
     let width = expr.width();
     let m = mask(width);
@@ -301,6 +320,31 @@ pub fn eval_expr(expr: &BvExpr, env: &BTreeMap<u32, u128>) -> u128 {
             };
             (value | fill) & mask(*to)
         }
+        BvExpr::Div {
+            num,
+            den,
+            signed,
+            remainder,
+        } => {
+            let dividend = eval_expr(num, env);
+            let divisor = eval_expr(den, env);
+            if divisor == 0 {
+                0
+            } else if *signed {
+                let x = to_signed(dividend, width);
+                let y = to_signed(divisor, width);
+                let v = if *remainder {
+                    x.wrapping_rem(y)
+                } else {
+                    x.wrapping_div(y)
+                };
+                from_signed(v) & m
+            } else if *remainder {
+                dividend % divisor
+            } else {
+                dividend / divisor
+            }
+        }
         BvExpr::Ite { cond, then, els } => {
             if eval_formula(cond, env) {
                 eval_expr(then, env)
@@ -309,6 +353,21 @@ pub fn eval_expr(expr: &BvExpr, env: &BTreeMap<u32, u128>) -> u128 {
             }
         }
     }
+}
+
+/// Reads a `width`-bit pattern as a signed value.
+fn to_signed(a: u128, width: u8) -> i128 {
+    let v = i128::try_from(a).unwrap_or(0);
+    if (a >> (width - 1)) & 1 == 1 {
+        v - (1i128 << width)
+    } else {
+        v
+    }
+}
+
+/// The two's-complement bit pattern of a signed value.
+fn from_signed(v: i128) -> u128 {
+    u128::from_le_bytes(v.to_le_bytes())
 }
 
 /// Evaluates a formula under `env`.
@@ -462,7 +521,16 @@ impl<'a> Translator<'a> {
                     rhs: Box::new(b),
                 })
             }
-            BinOp::Div | BinOp::Rem => unsupported(format!("the operator `{}`", op.symbol())),
+            BinOp::Div | BinOp::Rem => {
+                let a = self.int(l, Some(ty))?.0;
+                let b = self.int(r, Some(ty))?.0;
+                Ok(BvExpr::Div {
+                    num: Box::new(a),
+                    den: Box::new(b),
+                    signed: ty.is_signed(),
+                    remainder: op == BinOp::Rem,
+                })
+            }
             _ => unsupported(format!("the operator `{}` on integers", op.symbol())),
         }
     }
@@ -900,6 +968,23 @@ mod tests {
             }
         }
         Outcome::Unsat
+    }
+
+    #[test]
+    fn translation_agrees_on_quotients_and_remainders() {
+        // The asserts depend on the values of the quotient and the remainder, so
+        // a wrong value shows up as a disagreement.
+        assert_translation_agrees(
+            "fn q(a: u8, b: u8) -> u8 { let q = a / b; assert!(q <= a); q }",
+            &[ints(0, 255), ints(0, 255)],
+        );
+        // The divisor avoids zero: the quotient is only defined for a non-zero
+        // divisor, and the division-by-zero VC is what covers the rest.
+        let nonzero: Vec<Val> = ints(-128, -1).into_iter().chain(ints(1, 127)).collect();
+        assert_translation_agrees(
+            "fn r(a: i8, b: i8) -> i8 { let q = a / b; let r = a % b; assert!(q.wrapping_mul(b).wrapping_add(r) == a); r }",
+            &[ints(-128, 127), nonzero],
+        );
     }
 
     #[test]
