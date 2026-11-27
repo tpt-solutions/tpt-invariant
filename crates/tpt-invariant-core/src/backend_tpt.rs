@@ -528,4 +528,12 @@ mod tests {
             Verdict::Proven
         );
     }
+
+    #[test]
+    fn proves_arithmetic_shift_right_bounds() {
+        assert_eq!(
+            verdict("#[requires(a >= 0)] #[ensures(result <= a)] fn s(a: i8) -> i8 { a >> 1 }"),
+            Verdict::Proven
+        );
+    }
 }

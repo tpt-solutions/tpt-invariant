@@ -501,15 +501,39 @@ impl<'a> Translator<'a> {
                 let Term::Lit(Val::Int(amount)) = r else {
                     return unsupported("a shift by a non-constant amount");
                 };
-                if op == BinOp::Shr && ty.is_signed() {
-                    return unsupported("an arithmetic shift right");
-                }
-                let arg = Box::new(self.int(l, Some(ty))?.0);
+                let value = self.int(l, Some(ty))?.0;
                 let amount = u8::try_from(*amount).unwrap_or(u8::MAX).min(width);
-                Ok(if op == BinOp::Shl {
-                    BvExpr::Shl { arg, amount }
-                } else {
-                    BvExpr::Lshr { arg, amount }
+                if op == BinOp::Shl {
+                    return Ok(BvExpr::Shl {
+                        arg: Box::new(value),
+                        amount,
+                    });
+                }
+                if ty.is_signed() {
+                    // Arithmetic shift right: a negative value shifts its complement
+                    // logically and complements the result, which fills with ones.
+                    let sign = BvExpr::Extract {
+                        arg: Box::new(value.clone()),
+                        hi: width - 1,
+                        lo: width - 1,
+                    };
+                    let negative = Formula::Eq(sign, BvExpr::Const { width: 1, value: 1 });
+                    let complement = BvExpr::Not(Box::new(value.clone()));
+                    return Ok(BvExpr::Ite {
+                        cond: Box::new(negative),
+                        then: Box::new(BvExpr::Not(Box::new(BvExpr::Lshr {
+                            arg: Box::new(complement),
+                            amount,
+                        }))),
+                        els: Box::new(BvExpr::Lshr {
+                            arg: Box::new(value),
+                            amount,
+                        }),
+                    });
+                }
+                Ok(BvExpr::Lshr {
+                    arg: Box::new(value),
+                    amount,
                 })
             }
             BinOp::Mul => {
@@ -984,6 +1008,18 @@ mod tests {
         assert_translation_agrees(
             "fn r(a: i8, b: i8) -> i8 { let q = a / b; let r = a % b; assert!(q.wrapping_mul(b).wrapping_add(r) == a); r }",
             &[ints(-128, 127), nonzero],
+        );
+    }
+
+    #[test]
+    fn translation_agrees_on_arithmetic_shift_right() {
+        assert_translation_agrees(
+            "fn s(a: i8) -> i8 { let b = a >> 2; assert!(b * 4 <= a); b }",
+            &[ints(-128, 127)],
+        );
+        assert_translation_agrees(
+            "fn s(a: i8) -> i8 { let b = a >> 7; assert!(b == -1 || b == 0); b }",
+            &[ints(-128, 127)],
         );
     }
 
