@@ -121,35 +121,35 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 
 ## Phase 7 — Solver integration (`solver.rs`)
 - [x] Solver abstraction trait (so tpt-solver is swappable / mockable in tests) — `solver.rs`, with `Outcome` and `UnknownReason`
-- [ ] Translate symbolic exprs -> tpt-solver constraints (BV for exact overflow, LIA where sound & faster)
-- [ ] Query: "Path ∧ ¬VC satisfiable?" -> UNSAT = proven, SAT = counterexample
-- [ ] Counterexample extraction and mapping back to source variable names
-- [ ] Per-query timeout and complexity gate plumbing
-- [ ] Handle `unknown` / timeout results distinctly from SAT/UNSAT
-- [ ] Pin tpt-solver dependency (git/crates.io version) and keep license audit green
-- [ ] Integration tests using real tpt-solver
+- [~] Translate symbolic exprs -> constraints: neutral bit-vector IR (`solver.rs`, `vc_query`), checked against VC semantics on small domains. `backend_tpt.rs` lowers it to tpt-solver (Ite and extension via fresh variables). Not done: multiplication, division, arithmetic shift right, LIA
+- [x] Query: "Path ∧ ¬VC satisfiable?" -> UNSAT = proven, SAT = counterexample (`vc_query`, `verify_body`)
+- [x] Counterexample extraction and mapping back to source variable names (witness per parameter, signed rendering)
+- [~] Per-query timeout and complexity gate plumbing: the `timeout` argument is passed through; the enumerator uses a bit budget instead of a timer
+- [x] Handle `unknown` / timeout results distinctly from SAT/UNSAT (`Verdict::Unknown`; the enumerator returns `ResourceLimit`)
+- [~] Pin tpt-solver dependency: optional path dependency on the sibling checkout (`tpt-solver` feature). Not pinned to a version; license audit not run
+- [x] Integration tests using real tpt-solver: engine agrees with enumeration on small functions; decides 64-bit overflow; every answer is checked by the kernel
 - [ ] Soundness tests: translation matches Rust integer semantics
 
 ## Phase 8 — The 3-tier Gate
 - [~] Tier 1: bounded loop unrolling (default 50; k=10 quick pass under `--prove`) — bounded exploration and truncation reporting in `symbolic.rs`; no verdict or CLI wiring yet
-- [ ] Early return on counterexample found
-- [ ] Tier 2: k-induction — base case (reuses bounded run)
+- [x] Early return on counterexample found (`verify_body` stops at the first Sat)
+- [ ] Tier 2: k-induction — base case (reuses bounded run) [not implemented; loops only get the bounded result]
 - [ ] Tier 2: inductive step with havoc of loop-modified variables
 - [ ] Use user `#[invariant]` as strengthening in the inductive step
 - [ ] 2-second timeout and complexity gate for inductive step (configurable)
-- [ ] Tier 3: graceful fallback with message ("Passed bounded verification up to k=N...")
-- [ ] Result model: Proven (unbounded) / VerifiedBounded(k) / Counterexample / Unsupported
-- [ ] `--strict`: gate trip -> failing result
+- [x] Tier 3: graceful fallback with message (bounded result with the k-induction note under `--prove`)
+- [x] Result model: Proven / VerifiedBounded(k) / Counterexample / Unsupported / Unknown (`verify.rs`)
+- [x] `--strict`: gate trip -> failing result (exit 2 on a bounded result)
 - [ ] Nested loops handling policy
 - [ ] Tests: loops proven unbounded, loops falling back, buggy loops
 
 ## Phase 9 — CLI (`tpt-invariant-cli`)
 - [x] `cargo-invariant` binary so `cargo invariant check` works as a cargo subcommand
 - [x] clap definitions: `check`, `--prove`, `--strict`, `--bound N`, `--timeout`
-- [ ] Select package / file / function (`-p`, `--function`), workspace support
+- [~] Select package / file / function (`--function` done; `-p` rejected with a message; workspace support not done)
 - [ ] Read `cargo metadata` to find sources
-- [ ] Output formatting: colored pass / fail / bounded, counterexample ("Fails when x = -5") with source snippet
-- [ ] Machine-readable output (`--format json`)
+- [~] Output formatting: plain-text pass / fail / bounded and counterexample with witness; no colour, no source snippet
+- [x] Machine-readable output (`--format json`)
 - [x] Exit codes: 0 ok, 1 counterexample, 2 strict gate trip / unsupported, other for internal errors (constants defined; clap usage errors also exit 2)
 - [x] anyhow error handling; clear messages
 - [ ] Verify `cargo install` works and measure binary size (~10MB target)
