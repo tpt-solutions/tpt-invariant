@@ -16,6 +16,10 @@ readme = "../../README.md"
 name = "cargo-invariant"
 path = "src/main.rs"
 
+[features]
+default = []
+tpt-solver = ["tpt-invariant-core/tpt-solver"]
+
 [dependencies]
 tpt-invariant-core.workspace = true
 clap.workspace = true

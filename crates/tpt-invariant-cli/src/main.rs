@@ -99,9 +99,31 @@ fn normalize_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     args
 }
 
-/// Backend budget for exhaustive enumeration, in total variable bits. The
-/// enumerator is the interim backend until `tpt-solver` decides the queries.
-const ENUMERATE_MAX_BITS: u32 = 20;
+/// Verifies one lowered function with the configured backend.
+#[cfg(feature = "tpt-solver")]
+fn decide(body: &tpt_invariant_core::cfg::Body, opts: &Options) -> Verdict {
+    verify_body(
+        body,
+        &mut tpt_invariant_core::backend_tpt::TptSolver::default(),
+        opts,
+    )
+}
+
+/// Verifies one lowered function with the configured backend. Without the
+/// `tpt-solver` feature, the backend is exhaustive enumeration, which only
+/// decides functions with few input bits.
+#[cfg(not(feature = "tpt-solver"))]
+fn decide(body: &tpt_invariant_core::cfg::Body, opts: &Options) -> Verdict {
+    /// The enumerator's budget, in total variable bits.
+    const ENUMERATE_MAX_BITS: u32 = 20;
+    verify_body(
+        body,
+        &mut Enumerate {
+            max_bits: ENUMERATE_MAX_BITS,
+        },
+        opts,
+    )
+}
 
 /// The crate root that `check` reads: `src/lib.rs`, else `src/main.rs`.
 fn find_crate_root() -> Result<PathBuf> {
@@ -143,13 +165,7 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
             continue;
         }
         let verdict = match lower_fn(func) {
-            Ok(body) => verify_body(
-                &body,
-                &mut Enumerate {
-                    max_bits: ENUMERATE_MAX_BITS,
-                },
-                &opts,
-            ),
+            Ok(body) => decide(&body, &opts),
             Err(err) => Verdict::Unsupported(err.to_string()),
         };
         reports.push(FnReport { name, verdict });
