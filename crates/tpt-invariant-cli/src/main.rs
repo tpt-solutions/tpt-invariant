@@ -7,10 +7,16 @@
 //! - `3`: internal error (including "engine not implemented yet")
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use tpt_invariant_core::lower::{contracted_fns, lower_fn};
+use tpt_invariant_core::solver::Enumerate;
+use tpt_invariant_core::source::load_crate;
+use tpt_invariant_core::symbolic::Options;
+use tpt_invariant_core::verify::{Verdict, verify_body};
 
 /// Exit code: verified, no counterexample.
 pub const EXIT_OK: u8 = 0;
@@ -93,11 +99,185 @@ fn normalize_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     args
 }
 
+/// Backend budget for exhaustive enumeration, in total variable bits. The
+/// enumerator is the interim backend until `tpt-solver` decides the queries.
+const ENUMERATE_MAX_BITS: u32 = 20;
+
+/// The crate root that `check` reads: `src/lib.rs`, else `src/main.rs`.
+fn find_crate_root() -> Result<PathBuf> {
+    for candidate in ["src/lib.rs", "src/main.rs"] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    bail!("no `src/lib.rs` or `src/main.rs` in the current directory")
+}
+
+/// One function's result, as the report prints it.
+struct FnReport {
+    name: String,
+    verdict: Verdict,
+}
+
+/// The bound and mode that `check` runs at.
+fn check_options(args: &CheckArgs) -> Options {
+    let bound = if args.prove {
+        PROVE_QUICK_BOUND
+    } else {
+        args.bound
+    };
+    Options {
+        bound,
+        max_paths: 10_000,
+    }
+}
+
+fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
+    let file = load_crate(root)?;
+    let opts = check_options(args);
+    let mut reports = Vec::new();
+    for func in contracted_fns(&file.items) {
+        let name = func.sig.ident.to_string();
+        if args.function.as_deref().is_some_and(|only| only != name) {
+            continue;
+        }
+        let verdict = match lower_fn(func) {
+            Ok(body) => verify_body(
+                &body,
+                &mut Enumerate {
+                    max_bits: ENUMERATE_MAX_BITS,
+                },
+                &opts,
+            ),
+            Err(err) => Verdict::Unsupported(err.to_string()),
+        };
+        reports.push(FnReport { name, verdict });
+    }
+    Ok(reports)
+}
+
+/// Exit code for a set of reports. A counterexample wins over a gate or an
+/// unsupported function, and strict mode treats bounded results as a gate.
+fn exit_code(reports: &[FnReport], strict: bool) -> u8 {
+    let mut code = EXIT_OK;
+    for report in reports {
+        match &report.verdict {
+            Verdict::Counterexample { .. } => return EXIT_COUNTEREXAMPLE,
+            Verdict::Unsupported(_) | Verdict::Unknown(_) => code = EXIT_GATE_OR_UNSUPPORTED,
+            Verdict::VerifiedBounded { .. } if strict => code = EXIT_GATE_OR_UNSUPPORTED,
+            Verdict::Proven | Verdict::VerifiedBounded { .. } => {}
+        }
+    }
+    code
+}
+
+fn describe(verdict: &Verdict, prove: bool) -> String {
+    match verdict {
+        Verdict::Proven => "proven".to_owned(),
+        Verdict::VerifiedBounded { bound } => {
+            let note = if prove {
+                "; unbounded result not established (k-induction is not implemented)"
+            } else {
+                "; a loop reached the bound"
+            };
+            format!("bounded verification up to k={bound}{note}")
+        }
+        Verdict::Counterexample { vc, .. } => format!("counterexample: {vc}"),
+        Verdict::Unsupported(why) => format!("unsupported: {why}"),
+        Verdict::Unknown(reason) => format!("unknown: {reason:?}"),
+    }
+}
+
+fn print_text(reports: &[FnReport], prove: bool) {
+    for report in reports {
+        println!("fn {}: {}", report.name, describe(&report.verdict, prove));
+        if let Verdict::Counterexample { witness, .. } = &report.verdict {
+            for (name, value) in witness {
+                println!("    {name} = {value}");
+            }
+        }
+    }
+    let proven = reports
+        .iter()
+        .filter(|r| matches!(r.verdict, Verdict::Proven))
+        .count();
+    println!(
+        "{} function(s): {proven} proven, {} other",
+        reports.len(),
+        reports.len() - proven
+    );
+}
+
+/// Escapes a string for a JSON literal.
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn print_json(reports: &[FnReport], prove: bool) {
+    let items: Vec<String> = reports
+        .iter()
+        .map(|report| {
+            let (status, witness) = match &report.verdict {
+                Verdict::Proven => ("proven", String::new()),
+                Verdict::VerifiedBounded { .. } => ("bounded", String::new()),
+                Verdict::Counterexample { witness, .. } => {
+                    let pairs: Vec<String> = witness
+                        .iter()
+                        .map(|(n, v)| {
+                            format!(
+                                "{{\"name\":{},\"value\":{}}}",
+                                json_string(n),
+                                json_string(v)
+                            )
+                        })
+                        .collect();
+                    (
+                        "counterexample",
+                        format!(",\"witness\":[{}]", pairs.join(",")),
+                    )
+                }
+                Verdict::Unsupported(_) => ("unsupported", String::new()),
+                Verdict::Unknown(_) => ("unknown", String::new()),
+            };
+            format!(
+                "{{\"name\":{},\"status\":{},\"detail\":{}{witness}}}",
+                json_string(&report.name),
+                json_string(status),
+                json_string(&describe(&report.verdict, prove)),
+            )
+        })
+        .collect();
+    println!("[{}]", items.join(","));
+}
+
 fn run_check(args: &CheckArgs) -> Result<u8> {
-    // The verification engine is not wired up yet (todo.md, Phases 5-8).
-    // Report that explicitly rather than printing a false "verified".
-    let _ = args;
-    bail!("the verification engine is not implemented yet");
+    if args.package.is_some() {
+        bail!("selecting a package with `-p` is not implemented yet");
+    }
+    let root = find_crate_root()?;
+    let reports = verify_all(&root, args)?;
+    match args.format {
+        Format::Text => print_text(&reports, args.prove),
+        Format::Json => print_json(&reports, args.prove),
+    }
+    Ok(exit_code(&reports, args.strict))
 }
 
 fn main() -> ExitCode {
