@@ -121,7 +121,7 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 
 ## Phase 7 — Solver integration (`solver.rs`)
 - [x] Solver abstraction trait (so tpt-solver is swappable / mockable in tests) — `solver.rs`, with `Outcome` and `UnknownReason`
-- [~] Translate symbolic exprs -> constraints: neutral bit-vector IR (`solver.rs`, `vc_query`), checked against VC semantics on small domains. `backend_tpt.rs` lowers it to tpt-solver (Ite and extension via fresh variables). Not done: multiplication, division, arithmetic shift right, LIA
+- [~] Translate symbolic exprs -> constraints: neutral bit-vector IR (`solver.rs`, `vc_query`), checked against VC semantics on small domains. `backend_tpt.rs` lowers it to tpt-solver (Ite and extension via fresh variables). Multiplication is decided (overflow as a widened product). Not done: division and remainder, arithmetic shift right, LIA
 - [x] Query: "Path ∧ ¬VC satisfiable?" -> UNSAT = proven, SAT = counterexample (`vc_query`, `verify_body`)
 - [x] Counterexample extraction and mapping back to source variable names (witness per parameter, signed rendering)
 - [~] Per-query timeout and complexity gate plumbing: the `timeout` argument is passed through; the enumerator uses a bit budget instead of a timer
