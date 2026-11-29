@@ -14,14 +14,15 @@
 
 use std::fmt::Display;
 
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{BinOp as SynBinOp, Expr, FnArg, Lit, Pat, PatIdent, ReturnType, Stmt, Token};
 
 use crate::cfg::{
-    BasicBlock, BinOp, BlockId, Body, Constant, IntTy, LocalDecl, LocalId, LocalKind, Operand,
-    Rvalue, Statement, Terminator, Ty, UnOp,
+    BasicBlock, BinOp, BlockId, Body, Constant, IntTy, LocalDecl, LocalId, LocalKind, LoopEntry,
+    Operand, Rvalue, Statement, Terminator, Ty, UnOp,
 };
 
 /// Lowers one free function to a CFG [`Body`].
@@ -73,6 +74,7 @@ pub fn lower_fn(item: &syn::ItemFn) -> syn::Result<Body> {
 
     let (requires, ensures) = contract_exprs(&item.attrs)?;
     builder.ret_ty = ret_ty;
+    builder.snapshot_old(&ensures)?;
     builder.ensures = ensures;
     for req in &requires {
         builder.assume(req)?;
@@ -83,6 +85,58 @@ pub fn lower_fn(item: &syn::ItemFn) -> syn::Result<Body> {
     let value = if ret_ty.is_some() { value } else { None };
     builder.finish_return(value)?;
     Ok(builder.finish(sig.ident.to_string(), params, ret_ty))
+}
+
+/// Collects the argument of each `old(..)` call in `tokens`. Nested
+/// `old(..)` calls are left in the argument, where lowering rejects them.
+///
+/// # Errors
+///
+/// Returns an error when an `old(..)` argument does not parse as an
+/// expression.
+fn collect_old_args(tokens: TokenStream, out: &mut Vec<Expr>) -> syn::Result<()> {
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tree) = iter.next() {
+        match tree {
+            TokenTree::Ident(ident) if ident == "old" => {
+                if let Some(TokenTree::Group(group)) = iter.peek() {
+                    if group.delimiter() == Delimiter::Parenthesis {
+                        out.push(syn::parse2(group.stream())?);
+                        iter.next();
+                    }
+                }
+            }
+            TokenTree::Group(group) => collect_old_args(group.stream(), out)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Splits a loop body into its top-level `invariant!(..)` conditions and the
+/// rest of the body, which is lowered on its own.
+///
+/// # Errors
+///
+/// Returns an error when an invariant's condition does not parse.
+fn split_invariants(body: &syn::Block) -> syn::Result<(Vec<Expr>, syn::Block)> {
+    let mut invariants = Vec::new();
+    let mut rest = body.clone();
+    rest.stmts.clear();
+    for stmt in &body.stmts {
+        let mac = match stmt {
+            Stmt::Macro(stmt_mac) => Some(&stmt_mac.mac),
+            Stmt::Expr(Expr::Macro(expr_mac), _) => Some(&expr_mac.mac),
+            _ => None,
+        };
+        match mac {
+            Some(mac) if mac.path.is_ident("invariant") => {
+                invariants.push(mac.parse_body::<Expr>()?);
+            }
+            _ => rest.stmts.push(stmt.clone()),
+        }
+    }
+    Ok((invariants, rest))
 }
 
 /// The `requires` and `ensures` expressions of an item, in source order.
@@ -253,13 +307,17 @@ struct Builder {
     ret_ty: Option<Ty>,
     /// The `ensures` clauses, checked at every return point.
     ensures: Vec<Expr>,
+    /// The inductive-step entry of each loop lowered so far.
+    loop_entries: Vec<LoopEntry>,
+    /// Whether some loop was lowered inside another loop.
+    nested_loops: bool,
+    /// The value of each `old(..)` argument at entry, keyed by its source text.
+    old_snapshots: Vec<(String, LocalId)>,
 }
 
 /// Jump targets of one enclosing loop.
 #[derive(Clone, Copy)]
 struct LoopCtx {
-    /// The loop header. `invariant!` attaches here.
-    header: BlockId,
     /// Target of `continue`. For `for` loops this is the latch, not the header.
     continue_bb: BlockId,
     /// Target of `break`.
@@ -272,7 +330,6 @@ struct LoopCtx {
 struct PendingBlock {
     stmts: Vec<Statement>,
     term: Option<Terminator>,
-    invariants: Vec<String>,
 }
 
 impl Builder {
@@ -285,6 +342,9 @@ impl Builder {
             loops: Vec::new(),
             ret_ty: None,
             ensures: Vec::new(),
+            loop_entries: Vec::new(),
+            nested_loops: false,
+            old_snapshots: Vec::new(),
         };
         builder.new_block(); // the entry block, BlockId(0)
         builder
@@ -297,15 +357,20 @@ impl Builder {
             .map(|block| BasicBlock {
                 stmts: block.stmts,
                 term: block.term.unwrap_or(Terminator::Unreachable),
-                invariants: block.invariants,
             })
             .collect();
+        // The inductive step is offered only for a single, non-nested loop.
+        let loop_entry = match self.loop_entries.as_slice() {
+            [only] if !self.nested_loops => Some(*only),
+            _ => None,
+        };
         Body {
             name,
             params,
             ret_ty,
             locals: self.locals,
             blocks,
+            loop_entry,
         }
     }
 
@@ -346,6 +411,60 @@ impl Builder {
 
     fn switch_to(&mut self, bb: BlockId) {
         self.cur = bb;
+    }
+
+    /// Copies the value of every `old(..)` argument in `ensures` at entry, so
+    /// that `old(..)` can later refer to the copy after the body changes it.
+    fn snapshot_old(&mut self, ensures: &[Expr]) -> syn::Result<()> {
+        let mut args = Vec::new();
+        for expr in ensures {
+            collect_old_args(expr.to_token_stream(), &mut args)?;
+        }
+        for arg in args {
+            let key = arg.to_token_stream().to_string();
+            if self.old_snapshots.iter().any(|(known, _)| *known == key) {
+                continue;
+            }
+            let value = self.lower_value(&arg)?;
+            let copy = self.temp(None);
+            self.emit(Statement::Assign {
+                dst: copy,
+                rvalue: Rvalue::Use(value),
+            });
+            self.old_snapshots.push((key, copy));
+        }
+        Ok(())
+    }
+
+    /// Builds the inductive-step entry for a loop with header `header`. The
+    /// entry assumes each invariant and jumps to the header. The real
+    /// execution never reaches it. The current block is left unchanged.
+    fn loop_entry_block(&mut self, header: BlockId, invariants: &[Expr]) -> syn::Result<BlockId> {
+        if !self.loops.is_empty() {
+            self.nested_loops = true;
+        }
+        let saved = self.cur;
+        let entry = self.new_block();
+        self.switch_to(entry);
+        for inv in invariants {
+            self.assume(inv)?;
+        }
+        self.goto(header);
+        self.switch_to(saved);
+        self.loop_entries.push(LoopEntry { header, entry });
+        Ok(entry)
+    }
+
+    /// Asserts each invariant at the current point, which is a loop header.
+    fn assert_invariants(&mut self, invariants: &[Expr]) -> syn::Result<()> {
+        for inv in invariants {
+            let cond = self.lower_value(inv)?;
+            self.emit(Statement::Assert {
+                cond,
+                text: format!("invariant {}", inv.to_token_stream()),
+            });
+        }
+        Ok(())
     }
 
     /// Assumes `expr` holds. The path where it fails is `Infeasible`, which is
@@ -754,9 +873,11 @@ impl Builder {
         if while_expr.label.is_some() {
             return unsupported(while_expr, "labeled loops");
         }
+        let (invariants, loop_body) = split_invariants(&while_expr.body)?;
         let header = self.new_block();
         self.goto(header);
         self.switch_to(header);
+        self.assert_invariants(&invariants)?;
         let cond = self.lower_value(&while_expr.cond)?;
         let body = self.new_block();
         let exit = self.new_block();
@@ -768,13 +889,13 @@ impl Builder {
 
         self.switch_to(body);
         let ctx = LoopCtx {
-            header,
             continue_bb: header,
             exit,
             broke: false,
         };
-        self.lower_loop_body(ctx, &while_expr.body)?;
+        self.lower_loop_body(ctx, &loop_body)?;
         self.goto(header);
+        self.loop_entry_block(header, &invariants)?;
 
         self.switch_to(exit);
         Ok(None)
@@ -786,18 +907,20 @@ impl Builder {
         if loop_expr.label.is_some() {
             return unsupported(loop_expr, "labeled loops");
         }
+        let (invariants, loop_body) = split_invariants(&loop_expr.body)?;
         let header = self.new_block();
         let exit = self.new_block();
         self.goto(header);
         self.switch_to(header);
+        self.assert_invariants(&invariants)?;
         let ctx = LoopCtx {
-            header,
             continue_bb: header,
             exit,
             broke: false,
         };
-        let ctx = self.lower_loop_body(ctx, &loop_expr.body)?;
+        let ctx = self.lower_loop_body(ctx, &loop_body)?;
         self.goto(header);
+        self.loop_entry_block(header, &invariants)?;
 
         if ctx.broke {
             self.switch_to(exit);
@@ -1025,7 +1148,6 @@ impl Builder {
             self.bind(name, var);
         }
         let ctx = LoopCtx {
-            header,
             continue_bb: latch,
             exit,
             broke: false,
@@ -1061,6 +1183,7 @@ impl Builder {
             },
         });
         self.goto(header);
+        self.loop_entry_block(header, &[])?;
 
         self.switch_to(exit);
         Ok(None)
@@ -1075,6 +1198,16 @@ impl Builder {
         };
         if self.lookup(&func).is_some() {
             return unsupported(call, "calling a local variable");
+        }
+        if func == "old" {
+            let [arg] = call.args.iter().collect::<Vec<_>>()[..] else {
+                return Err(err(call, "`old` takes one argument"));
+            };
+            let key = arg.to_token_stream().to_string();
+            return match self.old_snapshots.iter().find(|(known, _)| *known == key) {
+                Some((_, copy)) => Ok(Some(Operand::Local(*copy))),
+                None => Err(err(call, "`old(..)` is only allowed in `ensures`")),
+            };
         }
         let args = call
             .args
@@ -1135,14 +1268,17 @@ impl Builder {
                 Ok(())
             }
             "invariant" => {
-                let inv: Expr = mac.parse_body()?;
-                let Some(header) = self.loops.last().map(|ctx| ctx.header) else {
-                    return Err(err(mac, "`invariant!` is only allowed inside a loop body"));
-                };
-                self.blocks[header.0]
-                    .invariants
-                    .push(inv.to_token_stream().to_string());
-                Ok(())
+                // Top-level invariants are removed from the body before it is
+                // lowered (see `split_invariants`), so one that gets here is
+                // nested inside the loop body.
+                if self.loops.is_empty() {
+                    Err(err(mac, "`invariant!` is only allowed inside a loop body"))
+                } else {
+                    Err(err(
+                        mac,
+                        "`invariant!` must be a top-level statement of the loop body",
+                    ))
+                }
             }
             "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
                 let args = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)?;
@@ -1280,8 +1416,8 @@ mod tests {
         let body = lower_ok(
             "fn sum_to(n: u32) -> u32 { let mut s = 0; let mut i = 0; while i < n { s += i; i += 1; } s }",
         );
-        // entry, header, body, exit
-        assert_eq!(body.blocks.len(), 4);
+        // entry, header, body, exit, and the inductive-step entry (last)
+        assert_eq!(body.blocks.len(), 5);
         assert!(matches!(
             body.blocks[1].term,
             Terminator::Branch {
@@ -1326,7 +1462,14 @@ mod tests {
         let body = lower_ok(
             "fn count_up(n: i32) -> i32 { let mut i = 0; while i < n { invariant!(i >= 0); i += 1; } i }",
         );
-        assert_eq!(body.blocks[1].invariants, vec!["i >= 0".to_owned()]);
+        assert!(body.loop_entry.is_some());
+        assert!(
+            body.blocks[1].stmts.iter().any(|stmt| matches!(
+                stmt,
+                Statement::Assert { text, .. } if text == "invariant i >= 0"
+            )),
+            "the header checks the invariant"
+        );
     }
 
     #[test]

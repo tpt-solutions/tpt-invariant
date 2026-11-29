@@ -6,16 +6,20 @@
 //! - [`Verdict::Proven`]: every path was explored and every VC holds.
 //! - [`Verdict::VerifiedBounded`]: every explored VC holds, but some loop
 //!   reached the bound, so the result covers only that many iterations. This
-//!   is also the Tier 3 fallback. Tier 2 (k-induction) is not implemented yet,
-//!   so the bounded result is all that loops can get.
+//!   is also the Tier 3 fallback.
+//!
+//! [`verify_unbounded`] adds Tier 2 on top of the bounded run. It upgrades a
+//! bounded result to [`Verdict::Proven`] when the inductive step holds.
 //! - [`Verdict::Counterexample`]: some VC has a model. The witness is a set
 //!   of parameter values that makes it fail.
 //! - [`Verdict::Unsupported`]: the function is outside what can be verified.
 //! - [`Verdict::Unknown`]: the backend gave no answer.
 
+use std::time::Duration;
+
 use crate::cfg::{Body, Ty};
 use crate::solver::{Assignment, Outcome, Query, Solver, UnknownReason, vc_query};
-use crate::symbolic::{Options, generate_vcs, infer_types};
+use crate::symbolic::{Options, generate_step_vcs, generate_vcs, infer_types};
 
 /// The result of verifying one function.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +89,60 @@ where
     }
 }
 
+/// Tier 2: verifies `body` at the depth in `opts`, then tries to make a
+/// bounded result unbounded by k-induction.
+///
+/// The bounded run is the base case. It is the same as [`verify_body`], so
+/// any counterexample or unknown is returned as it is. When the run is
+/// bounded, the inductive step ([`generate_step_vcs`]) is decided with
+/// `timeout` on each query. If every VC holds, the result is
+/// [`Verdict::Proven`]. Otherwise the bounded result stays. A failing step is
+/// not a counterexample, since the step starts in an arbitrary state.
+pub fn verify_unbounded<S>(
+    body: &Body,
+    solver: &mut S,
+    opts: &Options,
+    timeout: Option<Duration>,
+) -> Verdict
+where
+    S: Solver<Query = Query, Model = Assignment>,
+{
+    let verdict = verify_body(body, solver, opts);
+    if !matches!(verdict, Verdict::VerifiedBounded { .. }) {
+        return verdict;
+    }
+    if induction_step_holds(body, solver, opts, timeout) {
+        Verdict::Proven
+    } else {
+        verdict
+    }
+}
+
+/// Whether every VC of the inductive step is decided unsatisfiable.
+fn induction_step_holds<S>(
+    body: &Body,
+    solver: &mut S,
+    opts: &Options,
+    timeout: Option<Duration>,
+) -> bool
+where
+    S: Solver<Query = Query, Model = Assignment>,
+{
+    let Ok(set) = generate_step_vcs(body, opts) else {
+        return false;
+    };
+    if set.truncated {
+        return false;
+    }
+    let Ok(types) = infer_types(body) else {
+        return false;
+    };
+    set.vcs.iter().all(|vc| match vc_query(&types, vc) {
+        Ok(query) => matches!(solver.check(&query, timeout), Outcome::Unsat),
+        Err(_) => false,
+    })
+}
+
 /// The parameter values of a model, rendered for a person.
 fn witness(body: &Body, model: &Assignment) -> Vec<(String, String)> {
     body.params
@@ -117,6 +175,7 @@ fn render_int(raw: u128, width: u32, signed: bool) -> String {
 mod tests {
     use super::*;
     use crate::solver::Enumerate;
+    use std::time::Duration;
 
     fn verify(src: &str, opts: &Options) -> Verdict {
         let item: syn::ItemFn = syn::parse_str(src).expect("test source parses");
@@ -188,6 +247,76 @@ mod tests {
             ),
             Verdict::VerifiedBounded { bound: 5 }
         );
+    }
+
+    #[test]
+    fn old_refers_to_the_value_at_entry() {
+        assert_eq!(
+            verify(
+                "#[requires(x < 100)] #[ensures(result == old(x) + 1)] fn inc(mut x: u8) -> u8 { x += 1; x }",
+                &Options::default()
+            ),
+            Verdict::Proven
+        );
+        match verify(
+            "#[requires(x < 100)] #[ensures(result == old(x))] fn inc(mut x: u8) -> u8 { x += 1; x }",
+            &Options::default(),
+        ) {
+            Verdict::Counterexample { vc, .. } => assert!(vc.contains("ensures"), "{vc}"),
+            other => panic!("expected a counterexample, got {other:?}"),
+        }
+    }
+
+    fn verify_tier2(src: &str, bound: u32) -> Verdict {
+        let item: syn::ItemFn = syn::parse_str(src).expect("test source parses");
+        let body = crate::lower::lower_fn(&item).expect("test source lowers");
+        let opts = Options {
+            bound,
+            max_paths: 10_000,
+        };
+        verify_unbounded(
+            &body,
+            &mut Enumerate { max_bits: 16 },
+            &opts,
+            Some(Duration::from_secs(2)),
+        )
+    }
+
+    const EVENS: &str = "#[ensures(result % 2 == 0)] fn evens() -> u8 { \
+        let mut x: u8 = 0; while x < 100 { invariant!(x % 2 == 0); x += 2; } x }";
+
+    #[test]
+    fn an_inductive_invariant_makes_a_bounded_loop_proven() {
+        assert_eq!(verify_tier2(EVENS, 5), Verdict::Proven);
+    }
+
+    #[test]
+    fn without_the_invariant_the_loop_stays_bounded() {
+        let src = EVENS.replace("invariant!(x % 2 == 0);", "");
+        assert_eq!(verify_tier2(&src, 5), Verdict::VerifiedBounded { bound: 5 });
+    }
+
+    #[test]
+    fn a_false_invariant_is_a_counterexample_within_the_bound() {
+        let src = "fn bad() -> u8 { let mut x: u8 = 0; while x < 100 { invariant!(x < 50); x += 2; } x }";
+        match verify_tier2(src, 60) {
+            Verdict::Counterexample { vc, .. } => assert!(vc.contains("invariant"), "{vc}"),
+            other => panic!("expected a counterexample, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_false_invariant_beyond_the_bound_is_not_proven() {
+        let src = "fn bad() -> u8 { let mut x: u8 = 0; while x < 100 { invariant!(x < 50); x += 2; } x }";
+        assert_eq!(verify_tier2(src, 5), Verdict::VerifiedBounded { bound: 5 });
+    }
+
+    #[test]
+    fn nested_loops_do_not_get_the_inductive_step() {
+        let src = "#[ensures(result % 2 == 0)] fn n() -> u8 { let mut x: u8 = 0; \
+            while x < 100 { invariant!(x % 2 == 0); let mut j: u8 = 0; \
+            while j < 1 { j += 1; } x += 2; } x }";
+        assert_eq!(verify_tier2(src, 5), Verdict::VerifiedBounded { bound: 5 });
     }
 
     #[test]

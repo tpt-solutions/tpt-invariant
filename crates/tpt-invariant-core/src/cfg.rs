@@ -377,9 +377,18 @@ pub struct BasicBlock {
     pub stmts: Vec<Statement>,
     /// The terminator.
     pub term: Terminator,
-    /// Source text of `invariant!(..)` annotations on a loop header. Empty
-    /// for other blocks. These feed the k-induction step (todo.md, Phase 8).
-    pub invariants: Vec<String>,
+}
+
+/// The entry of the inductive step for a function's only loop (todo.md,
+/// Phase 8). `entry` is not reached from block 0. It assumes the loop's
+/// `invariant!` clauses and jumps to `header`. The step starts there in an
+/// arbitrary state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopEntry {
+    /// The loop header, which holds the invariant checks.
+    pub header: BlockId,
+    /// The block that assumes the invariants and enters the header.
+    pub entry: BlockId,
 }
 
 /// The CFG of one function.
@@ -395,6 +404,10 @@ pub struct Body {
     pub locals: Vec<LocalDecl>,
     /// Basic blocks. Block 0 is the entry.
     pub blocks: Vec<BasicBlock>,
+    /// The inductive-step entry, when the function has exactly one loop and
+    /// that loop is not nested. Otherwise `None`, and only bounded results are
+    /// possible.
+    pub loop_entry: Option<LoopEntry>,
 }
 
 impl Body {
@@ -428,9 +441,6 @@ impl Body {
         for (i, block) in self.blocks.iter().enumerate() {
             // `\l` left-justifies each line in DOT. Only the text is escaped.
             let mut label = format!("bb{i}\\l");
-            for inv in &block.invariants {
-                let _ = write!(label, "invariant {}\\l", dot_escape(inv));
-            }
             for stmt in &block.stmts {
                 let _ = write!(label, "{}\\l", dot_escape(&self.fmt_statement(stmt)));
             }

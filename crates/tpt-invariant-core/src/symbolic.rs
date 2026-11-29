@@ -466,8 +466,43 @@ fn constrain(
 /// # Errors
 ///
 /// Returns [`Unsupported`] for wide integers, calls, unsupported methods, type
-/// inference failures, and exploration beyond `opts.max_paths`.
+/// inference failures. Exploration stops at `opts.max_paths` leaves and marks
+/// the result truncated, so a large search is bounded rather than an error.
 pub fn generate_vcs(body: &Body, opts: &Options) -> Result<VcSet, Unsupported> {
+    explore_from(body, opts, BlockId(0), None)
+}
+
+/// Generates the VCs of the inductive step for the function's loop (todo.md,
+/// Phase 8), or `Unsupported` when the body has no step entry (see
+/// [`Body::loop_entry`]).
+///
+/// The step starts at the loop's entry block in an arbitrary state, with the
+/// invariants assumed. It runs the loop body once and checks the invariants
+/// at the second arrival at the header. It then follows every exit to the
+/// end of the function, so the `ensures` checks are included. Paths are not
+/// unrolled: the second arrival at the header ends its path.
+///
+/// # Errors
+///
+/// Returns [`Unsupported`] for the same reasons as [`generate_vcs`], and when
+/// the body has no step entry.
+pub fn generate_step_vcs(body: &Body, opts: &Options) -> Result<VcSet, Unsupported> {
+    let Some(entry) = body.loop_entry else {
+        return Err(Unsupported(
+            "the inductive step needs exactly one loop, and no nested loops".into(),
+        ));
+    };
+    explore_from(body, opts, entry.entry, Some(entry.header))
+}
+
+/// Explores `body` from `start` in an arbitrary state. `step_header` marks the
+/// loop header of an inductive step, whose second arrival ends the path.
+fn explore_from(
+    body: &Body,
+    opts: &Options,
+    start: BlockId,
+    step_header: Option<BlockId>,
+) -> Result<VcSet, Unsupported> {
     let types = infer_types(body)?;
     for ty in types.iter().flatten() {
         if let Ty::Int(int) = ty {
@@ -483,14 +518,17 @@ pub fn generate_vcs(body: &Body, opts: &Options) -> Result<VcSet, Unsupported> {
         body,
         types,
         opts,
+        step_header,
+        explored: 0,
         out: VcSet::default(),
     };
     let state = State {
         store: vec![None; body.locals.len()],
         path: Vec::new(),
         visits: vec![0; body.blocks.len()],
+        cut: false,
     };
-    explorer.explore(BlockId(0), state)?;
+    explorer.explore(start, state)?;
     Ok(explorer.out)
 }
 
@@ -503,25 +541,88 @@ struct State {
     path: Vec<Term>,
     /// How often each block has been visited on this path.
     visits: Vec<u32>,
+    /// Set when a term grew past [`MAX_TERM_NODES`]. The path is then cut
+    /// off and reported as truncated, since its later VCs could not be
+    /// decided.
+    cut: bool,
+}
+
+/// The largest term kept in a local. Terms are trees, not shared graphs, so a
+/// loop that feeds each value into the next (such as Euclid's `b = a % b`)
+/// doubles the size on every iteration. Past this bound the path is cut
+/// rather than copied.
+pub const MAX_TERM_NODES: usize = 1_000;
+
+/// Whether `term` has at most `limit` nodes.
+fn size_at_most(term: &Term, limit: usize) -> bool {
+    fn walk(term: &Term, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match term {
+            Term::Lit(_) | Term::Var(_) => true,
+            Term::Un(_, a) | Term::Wrap(_, a) => walk(a, budget),
+            Term::Bin(_, a, b) | Term::And(a, b) => walk(a, budget) && walk(b, budget),
+            Term::Ite(c, a, b) => walk(c, budget) && walk(a, budget) && walk(b, budget),
+            Term::Overflow(_, _, a, b) => walk(a, budget) && walk(b, budget),
+        }
+    }
+    let mut budget = limit;
+    walk(term, &mut budget)
 }
 
 struct Explorer<'a> {
     body: &'a Body,
     types: Vec<Option<Ty>>,
     opts: &'a Options,
+    /// The loop header of an inductive step, if this run is one.
+    step_header: Option<BlockId>,
+    /// Leaves reached so far, complete or cut off. This is the budget.
+    explored: usize,
     out: VcSet,
 }
 
 impl Explorer<'_> {
     fn explore(&mut self, bb: BlockId, mut st: State) -> Result<(), Unsupported> {
         let body = self.body;
-        st.visits[bb.0] += 1;
-        if st.visits[bb.0] > self.opts.bound {
+        // Every leaf, including truncated and infeasible ones, counts against
+        // the budget. Otherwise a search whose branches are cut off could grow
+        // without limit. Once the budget is spent, the rest of the tree is
+        // dropped and the result is reported as truncated.
+        if self.explored >= self.opts.max_paths {
             self.out.truncated = true;
             return Ok(());
         }
+        st.visits[bb.0] += 1;
+        if self.step_header == Some(bb) && st.visits[bb.0] == 2 {
+            // The second arrival checks that the invariants are preserved.
+            // The step does not assume them again, so the path ends here.
+            for stmt in &body.blocks[bb.0].stmts {
+                if st.cut {
+                    break;
+                }
+                self.stmt(stmt, &mut st)?;
+            }
+            if st.cut {
+                self.out.truncated = true;
+            }
+            return self.end_path();
+        }
+        if st.visits[bb.0] > self.opts.bound {
+            self.out.truncated = true;
+            self.explored += 1;
+            return Ok(());
+        }
         for stmt in &body.blocks[bb.0].stmts {
+            if st.cut {
+                break;
+            }
             self.stmt(stmt, &mut st)?;
+        }
+        if st.cut {
+            self.out.truncated = true;
+            return self.end_path();
         }
         match &body.blocks[bb.0].term {
             Terminator::Goto(target) => self.explore(*target, st),
@@ -545,7 +646,10 @@ impl Explorer<'_> {
                 }
             }
             Terminator::Return(_) | Terminator::Panic => self.end_path(),
-            Terminator::Infeasible => Ok(()),
+            Terminator::Infeasible => {
+                self.explored += 1;
+                Ok(())
+            }
             Terminator::Unreachable => {
                 self.vc(VcKind::Unreachable, &st, Term::Lit(Val::Bool(false)));
                 self.end_path()
@@ -555,12 +659,7 @@ impl Explorer<'_> {
 
     fn end_path(&mut self) -> Result<(), Unsupported> {
         self.out.paths += 1;
-        if self.out.paths > self.opts.max_paths {
-            return Err(Unsupported(format!(
-                "more than {} paths; raise the path limit",
-                self.opts.max_paths
-            )));
-        }
+        self.explored += 1;
         Ok(())
     }
 
@@ -568,7 +667,11 @@ impl Explorer<'_> {
         match stmt {
             Statement::Assign { dst, rvalue } => {
                 let term = self.rvalue(*dst, rvalue, st)?;
-                st.store[dst.0] = Some(term);
+                if size_at_most(&term, MAX_TERM_NODES) {
+                    st.store[dst.0] = Some(term);
+                } else {
+                    st.cut = true;
+                }
                 Ok(())
             }
             Statement::Assert { cond, text } => {
