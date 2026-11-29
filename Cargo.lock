@@ -326,6 +326,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde_json",
  "tpt-invariant-core",
 ]
 
@@ -333,6 +334,7 @@ dependencies = [
 name = "tpt-invariant-core"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "quote",
  "syn 2.0.119",
  "tpt-solver-check",
@@ -352,6 +354,7 @@ dependencies = [
 [[package]]
 name = "tpt-solver-check"
 version = "0.1.0"
+source = "git+https://github.com/tpt-solutions/tpt-solver.git?rev=c73921f4eb9883bb97a6c3a1d1263be85bc0d4ef#c73921f4eb9883bb97a6c3a1d1263be85bc0d4ef"
 dependencies = [
  "tpt-solver-core",
 ]
@@ -359,6 +362,7 @@ dependencies = [
 [[package]]
 name = "tpt-solver-core"
 version = "0.1.0"
+source = "git+https://github.com/tpt-solutions/tpt-solver.git?rev=c73921f4eb9883bb97a6c3a1d1263be85bc0d4ef#c73921f4eb9883bb97a6c3a1d1263be85bc0d4ef"
 
 [[package]]
 name = "trybuild"

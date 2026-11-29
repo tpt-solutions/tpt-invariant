@@ -21,6 +21,7 @@ default = []
 tpt-solver = ["dep:tpt-solver-core", "dep:tpt-solver-check"]
 
 [dependencies]
+proc-macro2.workspace = true
 quote.workspace = true
 syn.workspace = true
 tpt-solver-core = { git = "https://github.com/tpt-solutions/tpt-solver.git", rev = "c73921f4eb9883bb97a6c3a1d1263be85bc0d4ef", optional = true }
