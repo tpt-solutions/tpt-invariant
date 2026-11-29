@@ -106,16 +106,16 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 
 ## Phase 6 — Core: symbolic execution & VC generation (`symbolic.rs`)
 - [x] Symbolic expression type and typed symbolic store — `Term`, `Val`, `infer_types` (integers up to 64 bits)
-- [~] Path-condition accumulation and branch forking: forking done; state merging not done (paths are enumerated)
+- [~] Path-condition accumulation and branch forking: forking done; state merging not done (paths are enumerated). Decided limits: every leaf, cut-off or complete, counts against the path budget (256 in the CLI), and a term over 1,000 nodes cuts its path. Both give a truncated (bounded) result, never a false proof
 - [x] VC generation: `assert!` conditions
 - [x] VC generation: arithmetic overflow / underflow (debug semantics) — `+ - *`, unary `-`, `abs`
 - [x] VC generation: division / remainder by zero, `i32::MIN / -1`
 - [x] VC generation: shift-amount range (`<<` discards out-of-width bits, as Rust does in debug)
-- [ ] VC generation: `ensures` at each return point (with `old()` snapshots) — needs contract parsing into the CFG
-- [ ] Assume `requires` at function entry — needs contract parsing into the CFG
+- [x] VC generation: `ensures` at each return point (with `old()` snapshots) — `old(..)` arguments are copied at entry (`snapshot_old`)
+- [x] Assume `requires` at function entry — contracts are lowered into the CFG (`lower_fn`)
 - [ ] Callee contracts: assert callee `requires`, assume callee `ensures`
-- [ ] FFI / external calls as uninterpreted functions returning arbitrary values — calls are currently rejected as unsupported (sound)
-- [ ] Non-linear arithmetic detection (var * var) -> bound or flag for Tier 3
+- [ ] FFI / external calls as uninterpreted functions returning arbitrary values — decided: calls stay unsupported until callee contracts land, since an arbitrary result gives false counterexamples
+- [x] Non-linear arithmetic detection (var * var) — decided: no Tier 3 flag needed, because the solver bit-blasts multiplication (Phase 7)
 - [~] Source-span tracking on each VC for reporting — VCs carry the assert text, not spans
 - [x] Unit tests on small programs (known-valid and known-buggy) — each VC set is checked against a concrete interpreter over the full input domain of small types
 
@@ -133,32 +133,32 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 ## Phase 8 — The 3-tier Gate
 - [~] Tier 1: bounded loop unrolling (default 50; k=10 quick pass under `--prove`) — bounded exploration and truncation reporting in `symbolic.rs`; no verdict or CLI wiring yet
 - [x] Early return on counterexample found (`verify_body` stops at the first Sat)
-- [ ] Tier 2: k-induction — base case (reuses bounded run) [not implemented; loops only get the bounded result]
-- [ ] Tier 2: inductive step with havoc of loop-modified variables
-- [ ] Use user `#[invariant]` as strengthening in the inductive step
-- [ ] 2-second timeout and complexity gate for inductive step (configurable)
+- [x] Tier 2: k-induction — base case is the bounded run (`verify_unbounded`)
+- [x] Tier 2: inductive step — the loop is entered in an arbitrary state, with no havoc needed (`generate_step_vcs`, `Body::loop_entry`)
+- [x] Use user `#[invariant]` as strengthening in the inductive step (invariants are asserted at each header arrival and assumed at the step entry)
+- [x] 2-second timeout gate for the inductive step (`--timeout`, passed to each query). Configurable. The enumeration backend ignores timeouts
 - [x] Tier 3: graceful fallback with message (bounded result with the k-induction note under `--prove`)
 - [x] Result model: Proven / VerifiedBounded(k) / Counterexample / Unsupported / Unknown (`verify.rs`)
 - [x] `--strict`: gate trip -> failing result (exit 2 on a bounded result)
-- [ ] Nested loops handling policy
-- [ ] Tests: loops proven unbounded, loops falling back, buggy loops
+- [x] Nested loops handling policy — decided: the inductive step applies only to a function with exactly one loop, not nested. Anything else stays bounded
+- [x] Tests: loops proven unbounded, loops falling back, buggy loops (`verify::tests`, `cli.rs`)
 
 ## Phase 9 — CLI (`tpt-invariant-cli`)
 - [x] `cargo-invariant` binary so `cargo invariant check` works as a cargo subcommand
 - [x] clap definitions: `check`, `--prove`, `--strict`, `--bound N`, `--timeout`
-- [~] Select package / file / function (`--function` done; `-p` rejected with a message; workspace support not done)
-- [ ] Read `cargo metadata` to find sources
+- [x] Select package / file / function (`--function`, `-p`, and workspace members via `cargo metadata`)
+- [x] Read `cargo metadata` to find sources (`crate_roots`)
 - [~] Output formatting: plain-text pass / fail / bounded and counterexample with witness; no colour, no source snippet
 - [x] Machine-readable output (`--format json`)
 - [x] Exit codes: 0 ok, 1 counterexample, 2 strict gate trip / unsupported, other for internal errors (constants defined; clap usage errors also exit 2)
 - [x] anyhow error handling; clear messages
 - [ ] Verify `cargo install` works and measure binary size (~10MB target)
-- [ ] CLI integration tests (assert_cmd)
+- [x] CLI integration tests (`crates/tpt-invariant-cli/tests/cli.rs`; uses the built binary directly, not assert_cmd)
 
 ## Phase 10 — Testing, quality & benchmarks
-- [ ] Example corpus of contracted functions (max, abs, clamp, sum loop, gcd, binary search over ints)
-- [ ] Golden-output tests for CLI
-- [ ] Known-bug corpus: every counterexample must be reproducible when executed concretely
+- [~] Example corpus of contracted functions: `crates/tpt-invariant/examples/contracts.rs` (max, abs, cap, count_up, gcd). Binary search is not there yet, since its three-variable queries exceed the enumeration budget
+- [x] Golden-output tests for CLI (text and JSON)
+- [~] Known-bug corpus (`examples/known_bugs.rs`): each bug is reported with a witness. Reproducing the witness by running the code is not done
 - [ ] Soundness fuzzing: random programs, compare symbolic results vs concrete execution
 - [ ] Property tests for IR lowering
 - [ ] Performance benchmarks (criterion) and install-size / compile-time measurements
@@ -170,7 +170,7 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 - [ ] Docs on the Gated Unbounded philosophy and the tiers
 - [ ] Contract language reference
 - [ ] Rustdoc for all public items; docs.rs build passes
-- [ ] `examples/` directory with runnable demos
+- [x] `examples/` directory with runnable demos (`crates/tpt-invariant/examples/`)
 - [x] CHANGELOG.md and versioning policy
 - [ ] Final `cargo deny` + license audit before publishing
 - [ ] Publish order: tpt-solver (if separate) -> macros -> core -> cli
