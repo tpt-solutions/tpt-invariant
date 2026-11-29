@@ -1,0 +1,163 @@
+//! End-to-end tests of `cargo-invariant`: the exit codes, the text and JSON
+//! reports, `--prove`, `--strict`, and package selection. Each test writes a
+//! small crate under the test target directory and runs the binary in it.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// The verified example corpus, shared with `tpt-invariant`'s examples.
+const CONTRACTS: &str = include_str!("../../tpt-invariant/examples/contracts.rs");
+/// The known-bug corpus, shared with `tpt-invariant`'s examples.
+const KNOWN_BUGS: &str = include_str!("../../tpt-invariant/examples/known_bugs.rs");
+
+/// Writes a one-package crate named `name` whose `src/lib.rs` is `src`, and
+/// returns its directory.
+fn fixture(name: &str, src: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(dir.join("src")).expect("fixture directory");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        // An empty `[workspace]` keeps cargo from looking for a parent workspace.
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"),
+    )
+    .expect("fixture manifest");
+    std::fs::write(dir.join("src/lib.rs"), src).expect("fixture source");
+    dir
+}
+
+/// Runs `cargo-invariant check` with `args` in `dir`.
+fn check(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cargo-invariant"))
+        .arg("check")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("the binary runs")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().expect("the binary exits normally")
+}
+
+#[test]
+fn a_verified_crate_exits_zero() {
+    let dir = fixture(
+        "verified",
+        "#[ensures(result >= a && result >= b)] fn max(a: u8, b: u8) -> u8 { if a > b { a } else { b } }",
+    );
+    let output = check(&dir, &[]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    assert!(stdout(&output).contains("fn max: proven"));
+}
+
+#[test]
+fn a_counterexample_exits_one_with_its_witness() {
+    let dir = fixture("buggy", KNOWN_BUGS);
+    let output = check(&dir, &["--function", "increment"]);
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("fn increment: counterexample: arithmetic overflow in `+` on u8"),
+        "{text}"
+    );
+    assert!(text.contains("    x = 255"), "{text}");
+}
+
+#[test]
+fn the_text_report_for_the_known_bugs_is_stable() {
+    let dir = fixture("known_bugs_text", KNOWN_BUGS);
+    let output = check(&dir, &[]);
+    assert_eq!(code(&output), 1);
+    assert_eq!(
+        stdout(&output),
+        "fn increment: counterexample: arithmetic overflow in `+` on u8\n\
+         \x20   x = 255\n\
+         fn add_ten: counterexample: assertion `ensures result < 100` may fail\n\
+         \x20   x = 90\n\
+         fn quotient: counterexample: division by zero in `/`\n\
+         \x20   b = 0\n\
+         fn stops_early: counterexample: assertion `invariant i < 10` may fail\n\
+         4 function(s): 0 proven, 4 other\n"
+    );
+}
+
+#[test]
+fn the_default_report_for_the_example_corpus_is_stable() {
+    let dir = fixture("contracts_text", CONTRACTS);
+    let output = check(&dir, &[]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(
+        stdout(&output),
+        "fn max: proven\n\
+         fn abs: proven\n\
+         fn cap: proven\n\
+         fn count_up: bounded verification up to k=50; a loop reached the bound\n\
+         fn gcd: bounded verification up to k=50; a loop reached the bound\n\
+         5 function(s): 3 proven, 2 other\n"
+    );
+}
+
+#[test]
+fn prove_upgrades_the_loop_with_an_inductive_invariant() {
+    let dir = fixture("contracts_prove", CONTRACTS);
+    let output = check(&dir, &["--prove"]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    assert!(stdout(&output).contains("fn count_up: proven"));
+    assert!(stdout(&output).ends_with("5 function(s): 5 proven, 0 other\n"));
+}
+
+#[test]
+fn strict_turns_a_bounded_result_into_a_gate_failure() {
+    let dir = fixture(
+        "strict",
+        "#[ensures(result == 200)]\n\
+         fn reach() -> u8 { let mut i: u8 = 0; while i < 200 { i += 1; } i }",
+    );
+    let output = check(&dir, &["--prove", "--strict"]);
+    assert_eq!(code(&output), 2, "{}", stdout(&output));
+    assert!(stdout(&output).contains("bounded verification up to k=10"));
+}
+
+#[test]
+fn an_unsupported_function_exits_two() {
+    let dir = fixture(
+        "unsupported",
+        "#[requires(true)] fn generic<T>(x: u8) -> u8 { x }",
+    );
+    let output = check(&dir, &[]);
+    assert_eq!(code(&output), 2, "{}", stdout(&output));
+    assert!(stdout(&output).contains("fn generic: unsupported"));
+}
+
+#[test]
+fn json_reports_each_status_and_the_witness() {
+    let dir = fixture("json", KNOWN_BUGS);
+    let output = check(&dir, &["--format", "json"]);
+    assert_eq!(code(&output), 1);
+    let text = stdout(&output);
+    assert!(text.starts_with("[{\"name\":\"increment\",\"status\":\"counterexample\""));
+    assert!(text.contains("\"witness\":[{\"name\":\"x\",\"value\":\"255\"}]"), "{text}");
+    assert!(text.contains("\"name\":\"stops_early\",\"status\":\"counterexample\""));
+}
+
+#[test]
+fn an_unknown_package_is_an_internal_error() {
+    let dir = fixture("package_select", CONTRACTS);
+    let output = check(&dir, &["-p", "no-such-package"]);
+    assert_eq!(code(&output), 3);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no workspace package named `no-such-package`"),
+    );
+}
+
+#[test]
+fn the_function_filter_checks_one_function() {
+    let dir = fixture("filter", CONTRACTS);
+    let output = check(&dir, &["--function", "max"]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(stdout(&output), "fn max: proven\n1 function(s): 1 proven, 0 other\n");
+}

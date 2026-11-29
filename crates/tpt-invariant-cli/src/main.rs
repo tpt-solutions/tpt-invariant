@@ -9,14 +9,15 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use tpt_invariant_core::lower::{contracted_fns, lower_fn};
 use tpt_invariant_core::solver::Enumerate;
 use tpt_invariant_core::source::load_crate;
 use tpt_invariant_core::symbolic::Options;
-use tpt_invariant_core::verify::{Verdict, verify_body};
+use tpt_invariant_core::verify::{Verdict, verify_body, verify_unbounded};
 
 /// Exit code: verified, no counterexample.
 pub const EXIT_OK: u8 = 0;
@@ -31,6 +32,10 @@ pub const EXIT_INTERNAL: u8 = 3;
 pub const DEFAULT_BOUND: u32 = 50;
 /// Depth of the quick pass run under `--prove`.
 pub const PROVE_QUICK_BOUND: u32 = 10;
+/// Most leaves (complete or cut-off paths) explored per function. Past this
+/// the search is cut and the result is reported as bounded. Each leaf keeps
+/// its path conditions, so this also bounds memory.
+pub const MAX_PATHS: usize = 256;
 /// Default wall-clock gate for the inductive step, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 2;
 
@@ -99,41 +104,93 @@ fn normalize_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     args
 }
 
-/// Verifies one lowered function with the configured backend.
+/// Verifies one lowered function with the configured backend. `gate` is the
+/// inductive-step timeout under `--prove`, and `None` runs the bounded tier
+/// only.
 #[cfg(feature = "tpt-solver")]
-fn decide(body: &tpt_invariant_core::cfg::Body, opts: &Options) -> Verdict {
-    verify_body(
-        body,
-        &mut tpt_invariant_core::backend_tpt::TptSolver::default(),
-        opts,
-    )
+fn decide(body: &tpt_invariant_core::cfg::Body, opts: &Options, gate: Option<Duration>) -> Verdict {
+    let mut solver = tpt_invariant_core::backend_tpt::TptSolver::default();
+    run_tiers(body, &mut solver, opts, gate)
 }
 
 /// Verifies one lowered function with the configured backend. Without the
 /// `tpt-solver` feature, the backend is exhaustive enumeration, which only
 /// decides functions with few input bits.
 #[cfg(not(feature = "tpt-solver"))]
-fn decide(body: &tpt_invariant_core::cfg::Body, opts: &Options) -> Verdict {
+fn decide(body: &tpt_invariant_core::cfg::Body, opts: &Options, gate: Option<Duration>) -> Verdict {
     /// The enumerator's budget, in total variable bits.
     const ENUMERATE_MAX_BITS: u32 = 20;
-    verify_body(
-        body,
-        &mut Enumerate {
-            max_bits: ENUMERATE_MAX_BITS,
-        },
-        opts,
-    )
+    let mut solver = Enumerate {
+        max_bits: ENUMERATE_MAX_BITS,
+    };
+    run_tiers(body, &mut solver, opts, gate)
 }
 
-/// The crate root that `check` reads: `src/lib.rs`, else `src/main.rs`.
-fn find_crate_root() -> Result<PathBuf> {
-    for candidate in ["src/lib.rs", "src/main.rs"] {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return Ok(path);
+/// Runs the bounded tier, and the inductive-step gate when `gate` is set.
+fn run_tiers<S>(
+    body: &tpt_invariant_core::cfg::Body,
+    solver: &mut S,
+    opts: &Options,
+    gate: Option<Duration>,
+) -> Verdict
+where
+    S: tpt_invariant_core::solver::Solver<
+            Query = tpt_invariant_core::solver::Query,
+            Model = tpt_invariant_core::solver::Assignment,
+        >,
+{
+    match gate {
+        Some(timeout) => verify_unbounded(body, solver, opts, Some(timeout)),
+        None => verify_body(body, solver, opts),
+    }
+}
+
+/// The crate roots that `check` reads, as `(package name, root file)` pairs.
+///
+/// The packages come from `cargo metadata`: the one named by `package`, or
+/// every workspace member. Each package contributes its library target, or
+/// its binary target when it has no library.
+fn crate_roots(package: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
+    let output = std::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .context("running `cargo metadata`")?;
+    if !output.status.success() {
+        bail!(
+            "`cargo metadata` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("reading the `cargo metadata` output")?;
+    let mut roots = Vec::new();
+    for pkg in meta["packages"].as_array().into_iter().flatten() {
+        let Some(name) = pkg["name"].as_str() else {
+            continue;
+        };
+        if package.is_some_and(|wanted| wanted != name) {
+            continue;
+        }
+        let targets: Vec<&serde_json::Value> =
+            pkg["targets"].as_array().into_iter().flatten().collect();
+        let has_kind = |t: &serde_json::Value, kind: &str| {
+            t["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|k| k == kind))
+        };
+        let target = targets
+            .iter()
+            .find(|t| has_kind(t, "lib"))
+            .or_else(|| targets.iter().find(|t| has_kind(t, "bin")));
+        if let Some(src) = target.and_then(|t| t["src_path"].as_str()) {
+            roots.push((name.to_owned(), PathBuf::from(src)));
         }
     }
-    bail!("no `src/lib.rs` or `src/main.rs` in the current directory")
+    match (package, roots.is_empty()) {
+        (Some(wanted), true) => bail!("no workspace package named `{wanted}`"),
+        (None, true) => bail!("no library or binary target in the workspace"),
+        _ => Ok(roots),
+    }
 }
 
 /// One function's result, as the report prints it.
@@ -151,7 +208,7 @@ fn check_options(args: &CheckArgs) -> Options {
     };
     Options {
         bound,
-        max_paths: 10_000,
+        max_paths: MAX_PATHS,
     }
 }
 
@@ -164,8 +221,9 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
         if args.function.as_deref().is_some_and(|only| only != name) {
             continue;
         }
+        let gate = args.prove.then(|| Duration::from_secs(args.timeout));
         let verdict = match lower_fn(func) {
-            Ok(body) => decide(&body, &opts),
+            Ok(body) => decide(&body, &opts, gate),
             Err(err) => Verdict::Unsupported(err.to_string()),
         };
         reports.push(FnReport { name, verdict });
@@ -193,7 +251,7 @@ fn describe(verdict: &Verdict, prove: bool) -> String {
         Verdict::Proven => "proven".to_owned(),
         Verdict::VerifiedBounded { bound } => {
             let note = if prove {
-                "; unbounded result not established (k-induction is not implemented)"
+                "; unbounded result not established (the inductive step did not hold)"
             } else {
                 "; a loop reached the bound"
             };
@@ -284,11 +342,17 @@ fn print_json(reports: &[FnReport], prove: bool) {
 }
 
 fn run_check(args: &CheckArgs) -> Result<u8> {
-    if args.package.is_some() {
-        bail!("selecting a package with `-p` is not implemented yet");
+    let roots = crate_roots(args.package.as_deref())?;
+    let multiple = roots.len() > 1;
+    let mut reports = Vec::new();
+    for (package, root) in &roots {
+        for mut report in verify_all(root, args)? {
+            if multiple {
+                report.name = format!("{package}::{}", report.name);
+            }
+            reports.push(report);
+        }
     }
-    let root = find_crate_root()?;
-    let reports = verify_all(&root, args)?;
     match args.format {
         Format::Text => print_text(&reports, args.prove),
         Format::Json => print_json(&reports, args.prove),
@@ -350,3 +414,4 @@ mod tests {
         assert!(Cli::try_parse_from(["cargo-invariant", "check", "--bound", "100"]).is_ok());
     }
 }
+
