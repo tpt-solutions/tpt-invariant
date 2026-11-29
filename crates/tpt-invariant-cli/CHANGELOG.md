@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to the `tpt-invariant-cli` crate are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+The project uses [Semantic Versioning](https://semver.org/). Before 1.0.0, minor
+versions may contain breaking changes.
+
+## [Unreleased]
+
+### Added
+- `cargo-invariant` binary, run as `cargo invariant check`.
+- Options `--bound`, `--prove`, `--strict`, `--timeout`, `--function`, `-p` /
+  `--package` and `--format` (`text` or `json`).
+- Documented exit codes: `0` verified, `1` counterexample, `2` strict-gate trip or
+  unsupported, `3` internal error.
+- Bounded verification of contracted functions in the crate, with counterexample
+  witnesses in text and JSON output.
+- Optional `tpt-solver` feature, which selects the `tpt-solver` backend. The
+  default backend is exhaustive enumeration.
+- Crate-level README and this changelog.
+
+### Notes
+- `--prove` runs the bounded pass at k=10 but the k-induction tier is not
+  implemented, so the unbounded result is never established.
+- `-p` / `--package` is accepted but not implemented yet.
+- The `tpt-solver` feature depends on a git revision, which crates.io does not
+  accept. It must be resolved before this crate is published.

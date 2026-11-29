@@ -1,7 +1,7 @@
 [package]
 name = "tpt-invariant"
 description = "Lightweight, zero-FFI native Rust verifier for logical correctness (contracts, arithmetic, bounds)"
-keywords = ["verification", "contracts", "formal", "invariant", "smt"]
+keywords = ["verification", "contracts", "formal", "invariant", "static-analysis"]
 categories = ["development-tools", "development-tools::testing"]
 version.workspace = true
 edition.workspace = true
@@ -10,7 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme = "../../README.md"
+readme = "README.md"
 
 [dependencies]
 tpt-invariant-macros.workspace = true

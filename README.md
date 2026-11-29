@@ -1,19 +1,39 @@
 # tpt-invariant
 
+[![CI](https://github.com/tpt-solutions/tpt-invariant/actions/workflows/ci.yml/badge.svg)](https://github.com/tpt-solutions/tpt-invariant/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![MSRV 1.85](https://img.shields.io/badge/MSRV-1.85-orange.svg)](#minimum-supported-rust-version)
+
 A lightweight, zero-FFI, native Rust verifier for logical correctness:
 arithmetic, bounds, state transitions and user-defined contracts.
 
-> **Status: pre-alpha.** The contract macros and the `cargo invariant` CLI
-> skeleton exist. The verification engine and the `tpt-solver` backend are
-> still in development. `cargo invariant check` currently exits with an
-> internal-error message and does not verify anything.
+> **Status: pre-alpha.** The contract macros work, and `cargo invariant check`
+> runs bounded verification and a k-induction step (`--prove`) on a small subset
+> of Rust. Modular verification (callee contracts) is not implemented yet.
+> Nothing is published to crates.io yet, so install from a source checkout for
+> now. See [Status](#status).
+
+## Contents
+
+- [Vision](#vision)
+- [Contracts](#contracts)
+- [Installation](#installation)
+- [Running verification](#running-verification)
+- [What is and is not verified](#what-is-and-is-not-verified)
+- [Status](#status)
+- [Workspace layout](#workspace-layout)
+- [Building and testing](#building-and-testing)
+- [Contributing](#contributing)
+- [Documentation](#documentation)
+- [Minimum supported Rust version](#minimum-supported-rust-version)
+- [License](#license)
 
 ## Vision
 
-- **Fast to install.** `cargo install tpt-invariant-cli` gives you a small
-  binary. There is no C++ or Z3 dependency.
+- **Fast to install.** The CLI is a single small binary. There is no C++ or Z3
+  dependency in the default build.
 - **Rust-native.** Rust's borrow checker and type system already guarantee
-  memory and thread safety, so tpt-invariant only checks logical correctness.
+  memory and thread safety, so tpt-invariant checks only logical correctness.
 - **Gated unbounded.** Bounded checking is fast but incomplete. Unbounded
   checking is complete but can be slow. The tool runs a bounded pass first, then
   tries k-induction under a timeout gate. If the gate trips, it reports a
@@ -49,19 +69,80 @@ fn count(n: i64) -> i64 {
 Contracts have no runtime effect. Malformed contracts produce compile errors
 that point at the offending part of the expression.
 
-## CLI (planned interface)
+## Installation
+
+The crates are not on crates.io yet. Build the CLI from a checkout:
+
+```sh
+git clone https://github.com/tpt-solutions/tpt-invariant.git
+cd tpt-invariant
+cargo install --path crates/tpt-invariant-cli
+```
+
+Once published, this will be `cargo install tpt-invariant-cli`.
+
+In your project, add the facade:
+
+```toml
+[dependencies]
+tpt-invariant = "0.1"   # once published; until then, use a path or git dependency
+```
+
+## Running verification
 
 ```text
 cargo invariant check                    # bounded, up to 50
-cargo invariant check --prove            # bounded k=10, then k-induction with a 2s gate
-cargo invariant check --prove --strict   # fail if the unbounded gate trips
 cargo invariant check --bound 100        # custom bound
+cargo invariant check --prove            # bounded k=10 first (see Status: no unbounded tier yet)
+cargo invariant check --prove --strict   # fail (exit 2) if the unbounded gate trips
+cargo invariant check --function max     # one function only
+cargo invariant check --format json      # machine-readable output
 ```
 
-Exit codes: `0` verified, `1` counterexample, `2` strict-gate trip or
-unsupported construct, `3` internal error.
+`check` reads `src/lib.rs` (or `src/main.rs`), lowers each function with a
+contract, and reports one verdict per function:
 
-## Scope and boundaries
+```text
+fn max: proven
+fn count: bounded verification up to k=50; a loop reached the bound
+fn sub: counterexample: <vc>
+    x = 0
+    y = 1
+fn fetch: unsupported: <reason>
+```
+
+Exit codes:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Verified, with no counterexample. Bounded results count as verified unless `--strict` is set. |
+| `1` | Counterexample found. It takes priority over other results. |
+| `2` | Strict-mode gate tripped, a bounded result under `--strict`, an unsupported function, or an unknown answer. |
+| `3` | Internal error. |
+
+By default the solver backend is exhaustive enumeration, which is exact but
+only decides functions with few input bits (20 by default). The optional
+`tpt-solver` feature selects the [`tpt-solver`](https://github.com/tpt-solutions/tpt-solver)
+backend for larger queries. It is built from this repository, not from crates.io:
+
+```sh
+cargo install --path crates/tpt-invariant-cli --features tpt-solver
+```
+
+## What is and is not verified
+
+Supported today, in the verifier's MVP subset:
+
+- integers up to 64 bits, and `bool`;
+- `let`, assignment and compound assignment, `if` / `else`, `while`, `loop`,
+  `for` over `a..b` and `a..=b`, `break`, `continue`, `return`, and `match` on
+  integers and `bool`;
+- short-circuit `&&` and `||`, and `as` casts between integers and `bool`;
+- `abs`, `min`, `max`, `wrapping_add`, `wrapping_sub` and `wrapping_mul`;
+- `assert!`, `assert_eq!`, `assert_ne!` (and `debug_` forms), `panic!` and `unreachable!`.
+
+Arithmetic uses **debug semantics**: an overflow is a verification failure.
+`wrapping_*` operations are modelled exactly.
 
 tpt-invariant does **not** handle:
 
@@ -69,28 +150,74 @@ tpt-invariant does **not** handle:
 - concurrency or thread safety (the compiler and tools such as Loom do this);
 - non-linear arithmetic between variables (`x * y`). These are bounded or
   reported as unsupported;
-- FFI and system calls. These are treated as black boxes that return any valid
-  value.
+- FFI and system calls. These are treated as black boxes that return any valid value.
+
+## Status
+
+| Area | State |
+|------|-------|
+| Contract macros (`requires`, `ensures`, `invariant!`) with syntax checks | Done, with compile-pass and compile-fail tests. |
+| `cargo invariant check` options, output and exit codes | Done. |
+| Lowering of free functions to the CFG IR | Done for the MVP subset. |
+| Bounded symbolic execution and verification | Done. Default solver: enumeration. |
+| `tpt-solver` backend | Optional. Limited by the bit-vector coverage of `tpt-solver`; depends on a pinned git revision. |
+| Counterexample witnesses | Done. |
+| `requires` / `ensures` checking and `old()` | Done. |
+| Callee contracts (modular verification) | Not started. Calls to other functions are rejected. |
+| k-induction (`--prove` unbounded tier) | Done for a single, non-nested loop with invariants. Other loops stay bounded. |
+| `-p` / `--package` selection and workspace members | Done. |
+| Publishing to crates.io | Not yet. Crate names, metadata and READMEs are ready; `tpt-invariant-core` needs its git dependency resolved first. |
+
+The roadmap is in [`todo.md`](todo.md), and the design is in [`spec.txt`](spec.txt).
 
 ## Workspace layout
 
 | Crate | Purpose |
 |-------|---------|
-| `tpt-invariant` | User-facing facade; re-exports the macros as `tpt_invariant::contracts` |
-| `tpt-invariant-macros` | Proc macros `#[requires]`, `#[ensures]`, `invariant!` |
-| `tpt-invariant-core` | Verification engine (IR, symbolic execution, solver gate). In progress |
-| `tpt-invariant-cli` | `cargo-invariant` binary |
+| [`tpt-invariant`](crates/tpt-invariant/) | User-facing facade. Re-exports the macros as `tpt_invariant::contracts`. |
+| [`tpt-invariant-macros`](crates/tpt-invariant-macros/) | Proc macros `#[requires]`, `#[ensures]`, `invariant!`. |
+| [`tpt-invariant-core`](crates/tpt-invariant-core/) | Verification engine: IR, lowering, symbolic execution, solver integration. |
+| [`tpt-invariant-cli`](crates/tpt-invariant-cli/) | The `cargo-invariant` binary (`cargo invariant check`). |
+
+Each crate has its own README and CHANGELOG.
 
 ## Building and testing
 
 ```sh
 cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo deny check licenses
 ```
 
-The minimum supported Rust version is **1.85**.
+To check the optional backend, add `--features tpt-solver` to a build of the CLI
+or the core crate. That needs network access to the pinned `tpt-solver` git revision.
+
+## Contributing
+
+Contributions are handled through issues only. Please open an issue to report a
+bug, ask a question or propose a change, rather than a pull request. The
+roadmap is in `todo.md` and the design is in `spec.txt`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for details.
+
+Please report any `.stderr` mismatch in the compile-fail tests with the
+toolchain you used, since those files depend on the compiler version.
+
+## Documentation
+
+- Crate READMEs: [facade](crates/tpt-invariant/README.md),
+  [macros](crates/tpt-invariant-macros/README.md),
+  [core](crates/tpt-invariant-core/README.md),
+  [CLI](crates/tpt-invariant-cli/README.md).
+- Contract language reference: [docs/contracts.md](docs/contracts.md).
+- Verification tiers, verdicts and exit codes: [docs/tiers.md](docs/tiers.md).
+- Changelog for the workspace: [CHANGELOG.md](CHANGELOG.md).
+- API docs: `cargo doc --workspace --no-deps --open`.
+
+## Minimum supported Rust version
+
+The MSRV is **1.85** (the first stable release with edition 2024). It is
+enforced in CI.
 
 ## License
 

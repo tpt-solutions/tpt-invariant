@@ -14,9 +14,8 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 authors = ["TPT Solutions"]
-repository = "https://github.com/OWNER/tpt-invariant"
-homepage = "https://github.com/OWNER/tpt-invariant"
-readme = "README.md"
+repository = "https://github.com/tpt-solutions/tpt-invariant"
+homepage = "https://github.com/tpt-solutions/tpt-invariant"
 
 [workspace.dependencies]
 tpt-invariant = { path = "crates/tpt-invariant", version = "0.1.0" }

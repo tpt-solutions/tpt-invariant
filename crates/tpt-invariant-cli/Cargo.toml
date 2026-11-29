@@ -1,7 +1,7 @@
 [package]
 name = "tpt-invariant-cli"
 description = "cargo-invariant: run tpt-invariant verification from cargo (`cargo invariant check`)"
-keywords = ["verification", "cargo", "formal", "contracts"]
+keywords = ["verification", "cargo", "formal", "contracts", "cargo-subcommand"]
 categories = ["development-tools", "command-line-utilities"]
 version.workspace = true
 edition.workspace = true
@@ -10,7 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme = "../../README.md"
+readme = "README.md"
 
 [[bin]]
 name = "cargo-invariant"
