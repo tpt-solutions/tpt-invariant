@@ -38,6 +38,8 @@ pub enum Verdict {
         /// The parameter values, as `(name, value)` pairs. A parameter that
         /// the failing query does not constrain is left out.
         witness: Vec<(String, String)>,
+        /// The source line of the failing statement, or zero when unknown.
+        line: u32,
     },
     /// The function is outside what can be verified.
     Unsupported(String),
@@ -57,10 +59,11 @@ where
         Ok(set) => set,
         Err(err) => return Verdict::Unsupported(err.0),
     };
-    let types = match infer_types(body) {
+    let mut types = match infer_types(body) {
         Ok(types) => types,
         Err(err) => return Verdict::Unsupported(err.0),
     };
+    types.extend(set.fresh_types.iter().map(|ty| Some(*ty)));
     let mut unknown = None;
     for vc in &set.vcs {
         let query = match vc_query(&types, vc) {
@@ -73,6 +76,7 @@ where
                 return Verdict::Counterexample {
                     vc: vc.kind.to_string(),
                     witness: witness(body, &model),
+                    line: vc.line,
                 };
             }
             Outcome::Unknown(reason) => {
@@ -134,9 +138,10 @@ where
     if set.truncated {
         return false;
     }
-    let Ok(types) = infer_types(body) else {
+    let Ok(mut types) = infer_types(body) else {
         return false;
     };
+    types.extend(set.fresh_types.iter().map(|ty| Some(*ty)));
     set.vcs.iter().all(|vc| match vc_query(&types, vc) {
         Ok(query) => matches!(solver.check(&query, timeout), Outcome::Unsat),
         Err(_) => false,
@@ -186,7 +191,7 @@ mod tests {
     #[test]
     fn overflow_is_a_counterexample_with_a_witness() {
         match verify("fn a(x: u8) -> u8 { x + 1 }", &Options::default()) {
-            Verdict::Counterexample { vc, witness } => {
+            Verdict::Counterexample { vc, witness, .. } => {
                 assert!(vc.contains("overflow"), "{vc}");
                 assert_eq!(witness, vec![("x".to_owned(), "255".to_owned())]);
             }
@@ -226,7 +231,7 @@ mod tests {
             "#[ensures(result > x)] fn id(x: u8) -> u8 { x }",
             &Options::default(),
         ) {
-            Verdict::Counterexample { vc, witness } => {
+            Verdict::Counterexample { vc, witness, .. } => {
                 assert!(vc.contains("ensures"), "{vc}");
                 assert_eq!(witness, vec![("x".to_owned(), "0".to_owned())]);
             }
@@ -267,6 +272,85 @@ mod tests {
         }
     }
 
+    /// Verifies `caller`, which may call `callee` through its contract.
+    fn verify_call(lib_src: &str, user_src: &str) -> Verdict {
+        let callee_item: syn::ItemFn = syn::parse_str(lib_src).expect("test source parses");
+        let caller_item: syn::ItemFn = syn::parse_str(user_src).expect("test source parses");
+        let contracts = crate::lower::Contracts::from_items(&[&callee_item]);
+        let body =
+            crate::lower::lower_fn_with(&caller_item, &contracts).expect("test source lowers");
+        verify_body(&body, &mut Enumerate { max_bits: 16 }, &Options::default())
+    }
+
+    const INC: &str = "#[requires(x < 100)] #[ensures(result > x)] fn inc(x: u8) -> u8 { x + 1 }";
+
+    #[test]
+    fn a_call_is_verified_through_the_callee_contract() {
+        assert_eq!(
+            verify_call(
+                INC,
+                "#[requires(a < 50)] #[ensures(result > a)] fn outer(a: u8) -> u8 { inc(a) }"
+            ),
+            Verdict::Proven
+        );
+    }
+
+    #[test]
+    fn a_call_that_violates_the_callee_requires_is_a_counterexample() {
+        match verify_call(INC, "fn outer(a: u8) -> u8 { inc(a) }") {
+            Verdict::Counterexample { vc, witness, .. } => {
+                assert!(vc.contains("precondition of `inc`"), "{vc}");
+                assert_eq!(witness, vec![("a".to_owned(), "100".to_owned())]);
+            }
+            other => panic!("expected a counterexample, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_callee_ensures_is_all_the_caller_may_assume() {
+        match verify_call(
+            INC,
+            "#[requires(a < 50)] #[ensures(result == a + 1)] fn outer(a: u8) -> u8 { inc(a) }",
+        ) {
+            Verdict::Counterexample { vc, .. } => assert!(vc.contains("ensures"), "{vc}"),
+            other => panic!("expected a counterexample, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_call_gets_its_own_result() {
+        // Two calls return unrelated values, so `p == q` is not guaranteed.
+        // The argument is a literal, so the query has only the two results (16
+        // bits, within the enumeration budget).
+        match verify_call(
+            INC,
+            "fn outer() -> u8 { let p = inc(3); let q = inc(3); assert!(p == q); p }",
+        ) {
+            Verdict::Counterexample { vc, .. } => assert!(vc.contains("assertion"), "{vc}"),
+            other => panic!("expected a counterexample, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_caller_local_does_not_capture_a_callee_parameter() {
+        // The callee's `x` is the argument, not the caller's `x = 200`.
+        assert_eq!(
+            verify_call(
+                INC,
+                "#[requires(a < 50)] #[ensures(result > a)] fn outer(a: u8) -> u8 { let x: u8 = 200; let _ = x; inc(a) }"
+            ),
+            Verdict::Proven
+        );
+    }
+
+    #[test]
+    fn a_call_without_a_contract_stays_unsupported() {
+        assert!(matches!(
+            verify_call(INC, "fn outer(a: u8) -> u8 { g(a) }"),
+            Verdict::Unsupported(_)
+        ));
+    }
+
     fn verify_tier2(src: &str, bound: u32) -> Verdict {
         let item: syn::ItemFn = syn::parse_str(src).expect("test source parses");
         let body = crate::lower::lower_fn(&item).expect("test source lowers");
@@ -298,7 +382,8 @@ mod tests {
 
     #[test]
     fn a_false_invariant_is_a_counterexample_within_the_bound() {
-        let src = "fn bad() -> u8 { let mut x: u8 = 0; while x < 100 { invariant!(x < 50); x += 2; } x }";
+        let src =
+            "fn bad() -> u8 { let mut x: u8 = 0; while x < 100 { invariant!(x < 50); x += 2; } x }";
         match verify_tier2(src, 60) {
             Verdict::Counterexample { vc, .. } => assert!(vc.contains("invariant"), "{vc}"),
             other => panic!("expected a counterexample, got {other:?}"),
@@ -307,7 +392,8 @@ mod tests {
 
     #[test]
     fn a_false_invariant_beyond_the_bound_is_not_proven() {
-        let src = "fn bad() -> u8 { let mut x: u8 = 0; while x < 100 { invariant!(x < 50); x += 2; } x }";
+        let src =
+            "fn bad() -> u8 { let mut x: u8 = 0; while x < 100 { invariant!(x < 50); x += 2; } x }";
         assert_eq!(verify_tier2(src, 5), Verdict::VerifiedBounded { bound: 5 });
     }
 
@@ -335,6 +421,107 @@ mod tests {
         assert_eq!(
             verify_body(&body, &mut Enumerate { max_bits: 16 }, &Options::default()),
             Verdict::Unknown(UnknownReason::ResourceLimit)
+        );
+    }
+
+    /// Verifies `caller` against the associated functions and free functions of
+    /// `lib_src`, which are called by their `Type::name` path.
+    fn verify_with_impl(lib_src: &str, caller_src: &str) -> Verdict {
+        let file: syn::File = syn::parse_str(lib_src).expect("test source parses");
+        let fns = crate::lower::verifiable_fns(&file.items);
+        let contracts = crate::lower::Contracts::from_verifiable(&fns);
+        let caller: syn::ItemFn = syn::parse_str(caller_src).expect("test source parses");
+        let body = crate::lower::lower_fn_with(&caller, &contracts).expect("test source lowers");
+        verify_body(&body, &mut Enumerate { max_bits: 16 }, &Options::default())
+    }
+
+    const COUNTER: &str = "
+        struct Counter;
+        impl Counter {
+            #[requires(x < 100)]
+            #[ensures(result > x)]
+            fn bump(x: u8) -> u8 { x + 1 }
+        }";
+
+    #[test]
+    fn an_associated_function_is_verified_and_called_by_its_path() {
+        let caller = "#[requires(a < 100)] fn outer(a: u8) -> u8 { Counter::bump(a) }";
+        let src = format!(
+            "{COUNTER}
+{caller}"
+        );
+        assert_eq!(verify_with_impl(&src, caller), Verdict::Proven);
+    }
+
+    #[test]
+    fn a_call_through_an_associated_contract_can_fail_its_precondition() {
+        let caller = "fn outer(a: u8) -> u8 { Counter::bump(a) }";
+        let src = format!(
+            "{COUNTER}
+{caller}"
+        );
+        // With no precondition on the caller, `a` may be 100 or more.
+        let verdict = verify_with_impl(&src, caller);
+        assert!(
+            matches!(verdict, Verdict::Counterexample { .. }),
+            "{verdict:?}"
+        );
+    }
+
+    /// Verifies the associated function `name` of `src` as the verifier does
+    /// for a crate, with `Self` resolved to its own type.
+    fn verify_named(src: &str, name: &str) -> Verdict {
+        let file: syn::File = syn::parse_str(src).expect("test source parses");
+        let fns = crate::lower::verifiable_fns(&file.items);
+        let contracts = crate::lower::Contracts::from_verifiable(&fns);
+        let func = fns
+            .iter()
+            .find(|f| f.name == name)
+            .expect("the function is contracted");
+        let body = crate::lower::lower_verifiable(func, &contracts).expect("test source lowers");
+        verify_body(&body, &mut Enumerate { max_bits: 16 }, &Options::default())
+    }
+
+    #[test]
+    fn self_calls_resolve_to_the_own_type() {
+        let proven = "
+            struct Counter;
+            impl Counter {
+                #[requires(x < 100)]
+                #[ensures(result > x)]
+                fn bump(x: u8) -> u8 { x + 1 }
+                #[requires(y < 100)]
+                #[ensures(result > y)]
+                fn twice_bump(y: u8) -> u8 { Self::bump(y) }
+            }";
+        assert_eq!(verify_named(proven, "Counter::twice_bump"), Verdict::Proven);
+
+        let unguarded = "
+            struct Counter;
+            impl Counter {
+                #[requires(x < 100)]
+                #[ensures(result > x)]
+                fn bump(x: u8) -> u8 { x + 1 }
+                #[requires(true)]
+                fn call(y: u8) -> u8 { Self::bump(y) }
+            }";
+        let verdict = verify_named(unguarded, "Counter::call");
+        assert!(
+            matches!(verdict, Verdict::Counterexample { .. }),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn methods_taking_self_stay_unsupported() {
+        let file: syn::File =
+            syn::parse_str("struct C; impl C { #[requires(true)] fn m(self) {} }")
+                .expect("test source parses");
+        let fns = crate::lower::verifiable_fns(&file.items);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].name, "C::m");
+        assert!(
+            crate::lower::lower_fn_with(&fns[0].item, &crate::lower::Contracts::default()).is_err()
         );
     }
 

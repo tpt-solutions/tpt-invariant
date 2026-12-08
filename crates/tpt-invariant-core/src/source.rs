@@ -84,6 +84,7 @@ impl std::error::Error for LoadError {
 /// declaration has no file or two files, or when a `#[path]` attribute appears.
 pub fn load_crate(root: &Path) -> Result<syn::File, LoadError> {
     let mut file = parse_file(root)?;
+    tag_source_file(&mut file.items, root);
     let dir = root.parent().map(Path::to_path_buf).unwrap_or_default();
     expand_items(&mut file.items, root, &dir)?;
     Ok(file)
@@ -121,12 +122,70 @@ fn expand_items(items: &mut [syn::Item], from: &Path, dir: &Path) -> Result<(), 
         } else {
             let file_path = find_module_file(from, dir, &name)?;
             let mut parsed = parse_file(&file_path)?;
+            tag_source_file(&mut parsed.items, &file_path);
             expand_items(&mut parsed.items, &file_path, &child_dir)?;
             module.content = Some((syn::token::Brace::default(), parsed.items));
             module.semi = None;
         }
     }
     Ok(())
+}
+
+/// The name of the attribute that records the file a function was loaded from.
+/// The loader adds it, and the lowering reads it back into `Body::file`.
+pub const SOURCE_FILE_ATTR: &str = "tpt_source_file";
+
+/// Adds a [`SOURCE_FILE_ATTR`] attribute to every function in `items` and in
+/// their inline modules. Modules declared as `mod x;` are tagged when their own
+/// file is loaded.
+fn tag_source_file(items: &mut [syn::Item], file: &Path) {
+    let path = file.display().to_string();
+    for item in items {
+        match item {
+            syn::Item::Fn(func) => {
+                let lit = syn::LitStr::new(&path, proc_macro2::Span::call_site());
+                func.attrs.push(syn::Attribute {
+                    pound_token: syn::token::Pound::default(),
+                    style: syn::AttrStyle::Outer,
+                    bracket_token: syn::token::Bracket::default(),
+                    meta: syn::Meta::NameValue(syn::MetaNameValue {
+                        path: syn::parse_quote!(tpt_source_file),
+                        eq_token: syn::token::Eq::default(),
+                        value: syn::Expr::Lit(syn::ExprLit {
+                            attrs: Vec::new(),
+                            lit: syn::Lit::Str(lit),
+                        }),
+                    }),
+                });
+            }
+            syn::Item::Mod(module) => {
+                if let Some((_, inner)) = &mut module.content {
+                    tag_source_file(inner, file);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The file recorded by [`tag_source_file`], if the attributes carry one.
+#[must_use]
+pub fn source_file_of(attrs: &[syn::Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| {
+        if !attr.path().is_ident(SOURCE_FILE_ATTR) {
+            return None;
+        }
+        match &attr.meta {
+            syn::Meta::NameValue(nv) => match &nv.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(text),
+                    ..
+                }) => Some(text.value()),
+                _ => None,
+            },
+            _ => None,
+        }
+    })
 }
 
 /// Finds the single file for the module `name` declared in `dir`.
@@ -232,6 +291,44 @@ mod tests {
         let file = load_crate(&scratch.root()).expect("crate loads");
         // Items keep source order: `a` (its `inner` first), then `b`, then `top`.
         assert_eq!(contracted_names(&file), ["deep", "in_a", "in_b", "top"]);
+    }
+
+    #[test]
+    fn each_function_records_the_file_it_was_loaded_from() {
+        let scratch = Scratch::new("source-files");
+        scratch.write("lib.rs", "mod a;\nfn top() {}");
+        scratch.write("a/mod.rs", "mod inner;\nfn in_a() {}");
+        scratch.write("a/inner.rs", "pub fn deep() {}");
+        let file = load_crate(&scratch.root()).expect("crate loads");
+        let mut found = Vec::new();
+        collect_fns(&file.items, &mut found);
+        let file_of = |name: &str| {
+            found
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, f)| f.clone())
+                .unwrap_or_default()
+        };
+        assert!(file_of("top").ends_with("lib.rs"), "{}", file_of("top"));
+        assert!(file_of("in_a").ends_with("mod.rs"), "{}", file_of("in_a"));
+        assert!(file_of("deep").ends_with("inner.rs"), "{}", file_of("deep"));
+    }
+
+    /// Every function in `items` with the file recorded on it.
+    fn collect_fns(items: &[syn::Item], out: &mut Vec<(String, Option<String>)>) {
+        for item in items {
+            match item {
+                syn::Item::Fn(func) => {
+                    out.push((func.sig.ident.to_string(), source_file_of(&func.attrs)));
+                }
+                syn::Item::Mod(module) => {
+                    if let Some((_, inner)) = &module.content {
+                        collect_fns(inner, out);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]

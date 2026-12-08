@@ -32,6 +32,36 @@ use crate::cfg::{
 /// Returns a spanned error for generics, `self`, types other than integers and
 /// `bool`, and for any construct outside the MVP subset.
 pub fn lower_fn(item: &syn::ItemFn) -> syn::Result<Body> {
+    lower_fn_with(item, &Contracts::default())
+}
+
+/// Like [`lower_fn`], but a call to a function in `contracts` is lowered
+/// through that function's contract rather than rejected. See [`Contracts`].
+///
+/// # Errors
+///
+/// The same as [`lower_fn`].
+pub fn lower_fn_with(item: &syn::ItemFn, contracts: &Contracts) -> syn::Result<Body> {
+    lower_fn_in(item, contracts, None)
+}
+
+/// Lowers a function found by [`verifiable_fns`], so that `Self::name` calls
+/// inside an associated function resolve to its own type.
+///
+/// # Errors
+///
+/// As [`lower_fn_with`].
+pub fn lower_verifiable(func: &Verifiable, contracts: &Contracts) -> syn::Result<Body> {
+    lower_fn_in(&func.item, contracts, func.self_type.as_deref())
+}
+
+/// Lowers `item`. `self_type` is the type named by `Self` in the function, when
+/// it is an associated function.
+fn lower_fn_in(
+    item: &syn::ItemFn,
+    contracts: &Contracts,
+    self_type: Option<&str>,
+) -> syn::Result<Body> {
     let sig = &item.sig;
     if let Some(token) = &sig.constness {
         return unsupported(token, "`const fn`");
@@ -53,7 +83,9 @@ pub fn lower_fn(item: &syn::ItemFn) -> syn::Result<Body> {
         ReturnType::Type(_, ty) => Some(parse_ty(ty)?),
     };
 
-    let mut builder = Builder::new();
+    let mut builder = Builder::new(contracts.clone());
+    builder.line = line_of(sig.ident.span());
+    builder.self_type = self_type.map(str::to_owned);
     let mut params = Vec::new();
     for input in &sig.inputs {
         let FnArg::Typed(pat_ty) = input else {
@@ -83,8 +115,19 @@ pub fn lower_fn(item: &syn::ItemFn) -> syn::Result<Body> {
     let value = builder.lower_block_value(&item.block)?;
     // A unit function has no return value, even if its tail expression yields one.
     let value = if ret_ty.is_some() { value } else { None };
+    // The `ensures` checks belong to the tail expression, which is the last statement.
+    if let Some(last) = item.block.stmts.last() {
+        builder.line = line_of(last.span());
+    }
     builder.finish_return(value)?;
-    Ok(builder.finish(sig.ident.to_string(), params, ret_ty))
+    let mut body = builder.finish(sig.ident.to_string(), params, ret_ty);
+    body.file = crate::source::source_file_of(&item.attrs);
+    Ok(body)
+}
+
+/// The line a span starts on, or zero when span locations are unavailable.
+fn line_of(span: proc_macro2::Span) -> u32 {
+    u32::try_from(span.start().line).unwrap_or(0)
 }
 
 /// Collects the argument of each `old(..)` call in `tokens`. Nested
@@ -139,6 +182,106 @@ fn split_invariants(body: &syn::Block) -> syn::Result<(Vec<Expr>, syn::Block)> {
     Ok((invariants, rest))
 }
 
+/// The contract of one function, as a call site needs it.
+#[derive(Clone)]
+pub struct FnContract {
+    /// The parameters, in order, with their types.
+    pub params: Vec<(String, Ty)>,
+    /// The return type, or `None` for unit functions.
+    pub ret_ty: Option<Ty>,
+    /// The `requires` clauses. They may name only the parameters.
+    pub requires: Vec<Expr>,
+    /// The `ensures` clauses. They may name the parameters, `result`, and
+    /// `old(param)`.
+    pub ensures: Vec<Expr>,
+}
+
+/// The contracts that calls may use, keyed by function name.
+///
+/// Calls are matched by name, so a name defined more than once in the crate
+/// is left out, and calls to it stay unsupported. A function is included only
+/// when its parameters, return type and contract can be read, so the other
+/// functions are left out as well.
+#[derive(Clone, Default)]
+pub struct Contracts {
+    by_name: std::collections::BTreeMap<String, FnContract>,
+}
+
+impl Contracts {
+    /// Collects the contracts of `items`, which are the contracted free
+    /// functions of a crate (see [`contracted_fns`]).
+    #[must_use]
+    pub fn from_items(items: &[&syn::ItemFn]) -> Self {
+        Self::from_named(items.iter().map(|item| (item.sig.ident.to_string(), *item)))
+    }
+
+    /// Collects the contracts of the functions in `fns`, keyed by the names
+    /// their calls use (see [`verifiable_fns`]).
+    #[must_use]
+    pub fn from_verifiable(fns: &[Verifiable]) -> Self {
+        Self::from_named(fns.iter().map(|f| (f.name.clone(), &f.item)))
+    }
+
+    /// Builds the table from `(call name, function)` pairs. A name given twice
+    /// is dropped, so no call can use an ambiguous contract.
+    fn from_named<'a>(named: impl Iterator<Item = (String, &'a syn::ItemFn)>) -> Self {
+        let mut by_name = std::collections::BTreeMap::new();
+        let mut duplicated = std::collections::BTreeSet::new();
+        for (name, item) in named {
+            if duplicated.contains(&name) {
+                continue;
+            }
+            let Some(contract) = fn_contract(item) else {
+                continue;
+            };
+            if by_name.insert(name.clone(), contract).is_some() {
+                by_name.remove(&name);
+                duplicated.insert(name);
+            }
+        }
+        Self { by_name }
+    }
+
+    /// The contract of the function called `name`, if one is known.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&FnContract> {
+        self.by_name.get(name)
+    }
+}
+
+/// Reads the contract of `item`, or `None` when its signature or contract is
+/// outside the subset.
+fn fn_contract(item: &syn::ItemFn) -> Option<FnContract> {
+    let sig = &item.sig;
+    if !sig.generics.params.is_empty() || sig.asyncness.is_some() || sig.constness.is_some() {
+        return None;
+    }
+    let ret_ty = match &sig.output {
+        ReturnType::Default => None,
+        ReturnType::Type(_, ty) => Some(parse_ty(ty).ok()?),
+    };
+    let mut params = Vec::new();
+    for input in &sig.inputs {
+        let FnArg::Typed(pat_ty) = input else {
+            return None;
+        };
+        let Pat::Ident(ident) = &*pat_ty.pat else {
+            return None;
+        };
+        if !is_plain_ident(ident) {
+            return None;
+        }
+        params.push((ident.ident.to_string(), parse_ty(&pat_ty.ty).ok()?));
+    }
+    let (requires, ensures) = contract_exprs(&item.attrs).ok()?;
+    Some(FnContract {
+        params,
+        ret_ty,
+        requires,
+        ensures,
+    })
+}
+
 /// The `requires` and `ensures` expressions of an item, in source order.
 ///
 /// # Errors
@@ -168,6 +311,90 @@ pub fn contracted_fns(items: &[syn::Item]) -> Vec<&syn::ItemFn> {
     let mut out = Vec::new();
     collect_contracted(items, &mut out);
     out
+}
+
+/// A function the verifier checks, with the name that calls to it use: `max`
+/// for a free function, and `Counter::bump` for an associated function of the
+/// inherent `impl Counter`.
+#[derive(Clone)]
+pub struct Verifiable {
+    /// The name calls use.
+    pub name: String,
+    /// The function, with its contract attributes.
+    pub item: syn::ItemFn,
+    /// The type of an associated function, which `Self` names in its body.
+    pub self_type: Option<String>,
+}
+
+/// The contracted functions of `items`, free and associated, in source order.
+///
+/// Associated functions come from inherent `impl` blocks of a type named by a
+/// plain path, without generics. Methods that take `self` are included too, so
+/// that lowering reports them as unsupported rather than skipping them silently.
+#[must_use]
+pub fn verifiable_fns(items: &[syn::Item]) -> Vec<Verifiable> {
+    let mut out = Vec::new();
+    collect_verifiable(items, &mut out);
+    out
+}
+
+fn collect_verifiable(items: &[syn::Item], out: &mut Vec<Verifiable>) {
+    for item in items {
+        match item {
+            syn::Item::Fn(func) if has_contract_attr(&func.attrs) => out.push(Verifiable {
+                name: func.sig.ident.to_string(),
+                item: func.clone(),
+                self_type: None,
+            }),
+            syn::Item::Impl(imp) if imp.trait_.is_none() && imp.generics.params.is_empty() => {
+                let Some(type_name) = plain_type_name(&imp.self_ty) else {
+                    continue;
+                };
+                for member in &imp.items {
+                    if let syn::ImplItem::Fn(method) = member {
+                        if has_contract_attr(&method.attrs) {
+                            out.push(Verifiable {
+                                name: format!("{type_name}::{}", method.sig.ident),
+                                item: method_as_fn(method),
+                                self_type: Some(type_name.clone()),
+                            });
+                        }
+                    }
+                }
+            }
+            syn::Item::Mod(module) => {
+                if let Some((_, inner)) = &module.content {
+                    collect_verifiable(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The last segment of a type path with no generic arguments, such as `Counter`.
+fn plain_type_name(ty: &syn::Type) -> Option<String> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segment = type_path.path.segments.last()?;
+    if !segment.arguments.is_empty() {
+        return None;
+    }
+    Some(segment.ident.to_string())
+}
+
+/// An associated function as a free function, so that it lowers the same way.
+fn method_as_fn(method: &syn::ImplItemFn) -> syn::ItemFn {
+    syn::ItemFn {
+        attrs: method.attrs.clone(),
+        vis: method.vis.clone(),
+        sig: method.sig.clone(),
+        block: Box::new(method.block.clone()),
+    }
 }
 
 fn collect_contracted<'a>(items: &'a [syn::Item], out: &mut Vec<&'a syn::ItemFn>) {
@@ -237,6 +464,22 @@ fn local_name(path: &syn::ExprPath) -> Option<String> {
         return None;
     }
     path.path.get_ident().map(ToString::to_string)
+}
+
+/// The name of a call path such as `max` or `Counter::bump`: its segments
+/// joined by `::`. Segments with generic arguments are not names.
+fn path_name(path: &syn::ExprPath) -> Option<String> {
+    if path.qself.is_some() {
+        return None;
+    }
+    let mut names = Vec::new();
+    for segment in &path.path.segments {
+        if !segment.arguments.is_empty() {
+            return None;
+        }
+        names.push(segment.ident.to_string());
+    }
+    Some(names.join("::"))
 }
 
 fn parse_ty(ty: &syn::Type) -> syn::Result<Ty> {
@@ -313,6 +556,14 @@ struct Builder {
     nested_loops: bool,
     /// The value of each `old(..)` argument at entry, keyed by its source text.
     old_snapshots: Vec<(String, LocalId)>,
+    /// The functions whose contracts may be used at call sites.
+    contracts: Contracts,
+    /// The source line of the statement being lowered, or zero.
+    line: u32,
+    /// The type that `Self` names, in an associated function.
+    self_type: Option<String>,
+    /// The names whose contracts were assumed, in order of first use.
+    assumed_callees: Vec<String>,
 }
 
 /// Jump targets of one enclosing loop.
@@ -329,12 +580,18 @@ struct LoopCtx {
 #[derive(Default)]
 struct PendingBlock {
     stmts: Vec<Statement>,
+    /// The source line of each statement in `stmts`.
+    lines: Vec<u32>,
     term: Option<Terminator>,
 }
 
 impl Builder {
-    fn new() -> Self {
+    fn new(contracts: Contracts) -> Self {
         let mut builder = Self {
+            contracts,
+            line: 0,
+            self_type: None,
+            assumed_callees: Vec::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
             cur: BlockId(0),
@@ -351,12 +608,16 @@ impl Builder {
     }
 
     fn finish(self, name: String, params: Vec<LocalId>, ret_ty: Option<Ty>) -> Body {
+        let mut lines = Vec::with_capacity(self.blocks.len());
         let blocks = self
             .blocks
             .into_iter()
-            .map(|block| BasicBlock {
-                stmts: block.stmts,
-                term: block.term.unwrap_or(Terminator::Unreachable),
+            .map(|block| {
+                lines.push(block.lines);
+                BasicBlock {
+                    stmts: block.stmts,
+                    term: block.term.unwrap_or(Terminator::Unreachable),
+                }
             })
             .collect();
         // The inductive step is offered only for a single, non-nested loop.
@@ -371,6 +632,9 @@ impl Builder {
             locals: self.locals,
             blocks,
             loop_entry,
+            assumed_callees: self.assumed_callees,
+            lines,
+            file: None,
         }
     }
 
@@ -390,7 +654,9 @@ impl Builder {
     }
 
     fn emit(&mut self, stmt: Statement) {
-        self.blocks[self.cur.0].stmts.push(stmt);
+        let block = &mut self.blocks[self.cur.0];
+        block.stmts.push(stmt);
+        block.lines.push(self.line);
     }
 
     fn assign_temp(&mut self, rvalue: Rvalue, ty: Option<Ty>) -> LocalId {
@@ -545,9 +811,11 @@ impl Builder {
     /// Lowers a block. Its tail expression, if any, is the block's value.
     fn lower_block_value(&mut self, block: &syn::Block) -> syn::Result<Option<Operand>> {
         self.push_scope();
+        let outer_line = self.line;
         let mut value = None;
         let last = block.stmts.len().saturating_sub(1);
         for (i, stmt) in block.stmts.iter().enumerate() {
+            self.line = line_of(stmt.span());
             match stmt {
                 Stmt::Local(local) => self.lower_let(local)?,
                 Stmt::Expr(expr, None) if i == last => value = self.lower_expr(expr)?,
@@ -558,6 +826,7 @@ impl Builder {
                 Stmt::Item(item) => return unsupported(item, "items inside function bodies"),
             }
         }
+        self.line = outer_line;
         self.pop_scope();
         Ok(value)
     }
@@ -1193,12 +1462,17 @@ impl Builder {
         let Expr::Path(path) = &*call.func else {
             return unsupported(call, "calls through non-path callees");
         };
-        let Some(func) = local_name(path) else {
+        let Some(func) = path_name(path) else {
             return unsupported(call, "calls through qualified or generic paths");
         };
         if self.lookup(&func).is_some() {
             return unsupported(call, "calling a local variable");
         }
+        // `Self::name` inside an associated function names the function's own type.
+        let func = match (func.strip_prefix("Self::"), &self.self_type) {
+            (Some(rest), Some(ty)) => format!("{ty}::{rest}"),
+            _ => func,
+        };
         if func == "old" {
             let [arg] = call.args.iter().collect::<Vec<_>>()[..] else {
                 return Err(err(call, "`old` takes one argument"));
@@ -1214,9 +1488,90 @@ impl Builder {
             .iter()
             .map(|arg| self.lower_value(arg))
             .collect::<syn::Result<Vec<_>>>()?;
+        if let Some(contract) = self.contracts.get(&func).cloned() {
+            return self.lower_contract_call(call, &func, args, &contract);
+        }
         Ok(Some(Operand::Local(
             self.assign_temp(Rvalue::Call { func, args }, None),
         )))
+    }
+
+    /// A call through the callee's contract (modular verification).
+    ///
+    /// The callee's parameters are bound to fresh copies of the arguments. Its
+    /// `requires` clauses are asserted here. Its result is a fresh value, and
+    /// its `ensures` clauses are assumed about it. Only the callee's parameters,
+    /// `result` and `old(param)` are visible while the clauses are lowered. A
+    /// caller's own variables cannot capture them.
+    fn lower_contract_call(
+        &mut self,
+        call: &syn::ExprCall,
+        func: &str,
+        args: Vec<Operand>,
+        contract: &FnContract,
+    ) -> syn::Result<Option<Operand>> {
+        if args.len() != contract.params.len() {
+            return Err(err(
+                call,
+                format!(
+                    "`{func}` takes {} argument(s), but {} were given",
+                    contract.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        if !self.assumed_callees.iter().any(|known| known == func) {
+            self.assumed_callees.push(func.to_owned());
+        }
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![Vec::new()]);
+        let saved_old = std::mem::take(&mut self.old_snapshots);
+        self.push_scope();
+        for ((name, ty), arg) in contract.params.iter().zip(args) {
+            let copy = self.new_local(name.clone(), Some(*ty), LocalKind::User);
+            self.emit(Statement::Assign {
+                dst: copy,
+                rvalue: Rvalue::Use(arg),
+            });
+            self.bind(name.clone(), copy);
+            self.old_snapshots.push((name.clone(), copy));
+        }
+        let result = match contract.ret_ty {
+            Some(ty) => {
+                let value = self.new_local("result".to_owned(), Some(ty), LocalKind::User);
+                self.emit(Statement::Assign {
+                    dst: value,
+                    rvalue: Rvalue::Havoc,
+                });
+                self.bind("result".to_owned(), value);
+                Some(value)
+            }
+            None => None,
+        };
+        let outcome = self.assume_contract(func, contract);
+        self.pop_scope();
+        self.scopes = saved_scopes;
+        self.old_snapshots = saved_old;
+        outcome?;
+        Ok(result.map(Operand::Local))
+    }
+
+    /// Asserts the `requires` clauses of `contract` and assumes its `ensures`
+    /// clauses, in the scope that [`Self::lower_contract_call`] has set up.
+    fn assume_contract(&mut self, func: &str, contract: &FnContract) -> syn::Result<()> {
+        for req in &contract.requires {
+            let cond = self.lower_value(req)?;
+            self.emit(Statement::Assert {
+                cond,
+                text: format!(
+                    "precondition of `{func}` may fail: {}",
+                    req.to_token_stream()
+                ),
+            });
+        }
+        for ens in &contract.ensures {
+            self.assume(ens)?;
+        }
+        Ok(())
     }
 
     fn lower_method(&mut self, method: &syn::ExprMethodCall) -> syn::Result<Option<Operand>> {

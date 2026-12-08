@@ -286,6 +286,9 @@ impl fmt::Display for VcKind {
 pub struct Vc {
     /// What is being checked.
     pub kind: VcKind,
+    /// The source line of the statement that produced the VC, or zero when
+    /// unknown.
+    pub line: u32,
     /// The branch conditions and assertions that lead here.
     pub path: Vec<Term>,
     /// The condition that must hold.
@@ -332,6 +335,9 @@ pub struct VcSet {
     pub truncated: bool,
     /// How many complete paths were explored.
     pub paths: usize,
+    /// The types of the fresh variables that the VCs refer to. Variable
+    /// `body.locals.len() + i` has type `fresh_types[i]`.
+    pub fresh_types: Vec<Ty>,
 }
 
 /// Infers the type of every local the executor needs. Declared types, literal
@@ -404,7 +410,7 @@ fn unify_rvalue(
             Ok(())
         }
         Rvalue::Cast { to, .. } => constrain(body, types, dst_op, *to, changed),
-        Rvalue::Call { .. } => Ok(()),
+        Rvalue::Call { .. } | Rvalue::Havoc => Ok(()),
     }
 }
 
@@ -515,11 +521,13 @@ fn explore_from(
         }
     }
     let mut explorer = Explorer {
+        line: 0,
         body,
         types,
         opts,
         step_header,
         explored: 0,
+        fresh: Vec::new(),
         out: VcSet::default(),
     };
     let state = State {
@@ -529,6 +537,7 @@ fn explore_from(
         cut: false,
     };
     explorer.explore(start, state)?;
+    explorer.out.fresh_types = explorer.fresh;
     Ok(explorer.out)
 }
 
@@ -555,6 +564,8 @@ pub const MAX_TERM_NODES: usize = 1_000;
 
 /// Whether `term` has at most `limit` nodes.
 fn size_at_most(term: &Term, limit: usize) -> bool {
+    // `Overflow` has four fields, so its arm cannot share a pattern with `Bin`.
+    #[allow(clippy::match_same_arms)]
     fn walk(term: &Term, budget: &mut usize) -> bool {
         if *budget == 0 {
             return false;
@@ -574,12 +585,16 @@ fn size_at_most(term: &Term, limit: usize) -> bool {
 
 struct Explorer<'a> {
     body: &'a Body,
+    /// The source line of the statement being executed, or zero.
+    line: u32,
     types: Vec<Option<Ty>>,
     opts: &'a Options,
     /// The loop header of an inductive step, if this run is one.
     step_header: Option<BlockId>,
     /// Leaves reached so far, complete or cut off. This is the budget.
     explored: usize,
+    /// The type of each fresh variable made by [`Rvalue::Havoc`].
+    fresh: Vec<Ty>,
     out: VcSet,
 }
 
@@ -598,10 +613,11 @@ impl Explorer<'_> {
         if self.step_header == Some(bb) && st.visits[bb.0] == 2 {
             // The second arrival checks that the invariants are preserved.
             // The step does not assume them again, so the path ends here.
-            for stmt in &body.blocks[bb.0].stmts {
+            for (index, stmt) in body.blocks[bb.0].stmts.iter().enumerate() {
                 if st.cut {
                     break;
                 }
+                self.line = body.line_at(bb.0, index);
                 self.stmt(stmt, &mut st)?;
             }
             if st.cut {
@@ -614,16 +630,19 @@ impl Explorer<'_> {
             self.explored += 1;
             return Ok(());
         }
-        for stmt in &body.blocks[bb.0].stmts {
+        for (index, stmt) in body.blocks[bb.0].stmts.iter().enumerate() {
             if st.cut {
                 break;
             }
+            self.line = body.line_at(bb.0, index);
             self.stmt(stmt, &mut st)?;
         }
         if st.cut {
             self.out.truncated = true;
             return self.end_path();
         }
+        // The terminator has no statement of its own, so its VCs have no line.
+        self.line = 0;
         match &body.blocks[bb.0].term {
             Terminator::Goto(target) => self.explore(*target, st),
             Terminator::Branch {
@@ -657,6 +676,8 @@ impl Explorer<'_> {
         }
     }
 
+    // Kept as a `Result` so every terminator arm has the same type.
+    #[allow(clippy::unnecessary_wraps)]
     fn end_path(&mut self) -> Result<(), Unsupported> {
         self.out.paths += 1;
         self.explored += 1;
@@ -691,6 +712,7 @@ impl Explorer<'_> {
         }
         self.out.vcs.push(Vc {
             kind,
+            line: self.line,
             path: st.path.clone(),
             goal,
         });
@@ -726,6 +748,15 @@ impl Explorer<'_> {
         let dst_ty = self.types[dst.0];
         match rvalue {
             Rvalue::Use(op) => Self::operand(*op, st),
+            Rvalue::Havoc => {
+                // Each execution gets a variable of its own. Its id follows the
+                // body's locals, and `VcSet::fresh_types` gives its type.
+                let ty = dst_ty
+                    .ok_or_else(|| Unsupported("the type of a call result is not known".into()))?;
+                let id = self.body.locals.len() + self.fresh.len();
+                self.fresh.push(ty);
+                Ok(Term::Var(LocalId(id)))
+            }
             Rvalue::Binary { op, lhs, rhs } => {
                 let l = Self::operand(*lhs, st)?;
                 let r = Self::operand(*rhs, st)?;
@@ -1060,7 +1091,7 @@ mod tests {
                 (Val::Int(a), Ty::Int(t)) => Val::Int(wrap(*t, a)),
                 _ => panic!("unexpected cast"),
             },
-            Rvalue::Call { .. } => panic!("the tests use no calls"),
+            Rvalue::Call { .. } | Rvalue::Havoc => panic!("the tests use no calls"),
         })
     }
 

@@ -321,6 +321,10 @@ pub enum Rvalue {
         /// The arguments.
         args: Vec<Operand>,
     },
+    /// An arbitrary value of the destination's type. Each execution of the
+    /// statement gets a fresh value. A call to a function with a contract
+    /// lowers to this, followed by the contract's assumptions.
+    Havoc,
 }
 
 /// A non-terminating statement.
@@ -408,9 +412,28 @@ pub struct Body {
     /// that loop is not nested. Otherwise `None`, and only bounded results are
     /// possible.
     pub loop_entry: Option<LoopEntry>,
+    /// Functions whose contracts this body assumes, at a call site. A verdict
+    /// for this body is conditional on each of them holding.
+    pub assumed_callees: Vec<String>,
+    /// The source line of each statement: `lines[block][index]`. Zero means
+    /// the line is unknown, as for statements from macros or from contracts.
+    pub lines: Vec<Vec<u32>>,
+    /// The file the function was loaded from, when it came from `load_crate`.
+    pub file: Option<String>,
 }
 
 impl Body {
+    /// The source line of statement `index` in block `block`, or zero when
+    /// unknown.
+    #[must_use]
+    pub fn line_at(&self, block: usize, index: usize) -> u32 {
+        self.lines
+            .get(block)
+            .and_then(|lines| lines.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The declaration of `id`.
     #[must_use]
     pub fn local(&self, id: LocalId) -> &LocalDecl {
@@ -502,6 +525,7 @@ impl Body {
             }
             Rvalue::Cast { arg, to } => format!("{} as {to}", self.fmt_operand(arg)),
             Rvalue::Call { func, args } => format!("{func}({})", self.fmt_args(args)),
+            Rvalue::Havoc => "havoc".to_owned(),
         }
     }
 
