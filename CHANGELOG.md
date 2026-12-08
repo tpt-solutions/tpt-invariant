@@ -19,6 +19,10 @@ versions may contain breaking changes.
   build time.
 - `cargo invariant check` argument parsing (`--prove`, `--strict`, `--bound`,
   `--timeout`, `-p`, `--function`, `--format`) with the documented exit codes.
+- Modular verification: a call to a contracted function in the same crate is
+  checked through its `requires` (asserted) and `ensures` (assumed about a fresh
+  result). A proven caller that relies on an unproven callee is reported as
+  unsupported.
 - Bounded verification of contracted functions, with counterexample witnesses,
   `requires`/`ensures`/`old()`, and `invariant!` checks at loop headers.
 - Tier 2: a k-induction step under `--prove` for a single non-nested loop,

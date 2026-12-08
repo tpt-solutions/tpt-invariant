@@ -8,8 +8,8 @@ A lightweight, zero-FFI, native Rust verifier for logical correctness:
 arithmetic, bounds, state transitions and user-defined contracts.
 
 > **Status: pre-alpha.** The contract macros work, and `cargo invariant check`
-> runs bounded verification and a k-induction step (`--prove`) on a small subset
-> of Rust. Modular verification (callee contracts) is not implemented yet.
+> runs bounded verification, a k-induction step (`--prove`), and modular checks
+> of calls through contracts, on a small subset of Rust.
 > Nothing is published to crates.io yet, so install from a source checkout for
 > now. See [Status](#status).
 
@@ -163,7 +163,7 @@ tpt-invariant does **not** handle:
 | `tpt-solver` backend | Optional. Limited by the bit-vector coverage of `tpt-solver`; depends on a pinned git revision. |
 | Counterexample witnesses | Done. |
 | `requires` / `ensures` checking and `old()` | Done. |
-| Callee contracts (modular verification) | Not started. Calls to other functions are rejected. |
+| Callee contracts (modular verification) | Done for calls to contracted functions in the same crate. Other calls are rejected. |
 | k-induction (`--prove` unbounded tier) | Done for a single, non-nested loop with invariants. Other loops stay bounded. |
 | `-p` / `--package` selection and workspace members | Done. |
 | Publishing to crates.io | Not yet. Crate names, metadata and READMEs are ready; `tpt-invariant-core` needs its git dependency resolved first. |
