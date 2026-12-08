@@ -98,106 +98,57 @@ fn fail<T>(what: &str) -> Result<T, String> {
     Err(format!("the engine has no {what}"))
 }
 
-/// The quotient or remainder of `a / b`, as a fresh variable constrained by
-/// the identity `a = q * b + r` in double width. The constraint applies where
-/// division is defined: a non-zero divisor, and for signed operands not
-/// `MIN / -1`. Elsewhere the VC for that condition is what fails, so the fresh
-/// value is never relied upon there.
-#[allow(clippy::many_single_char_names)]
-fn division_definition(
-    next: &mut u32,
-    a: &BvExpr,
-    b: &BvExpr,
-    signed: bool,
-    remainder: bool,
-) -> (BvExpr, Formula) {
+/// The quotient or remainder of `a / b` (or of `a % b` when `remainder`), as a
+/// term that the engine's own division circuit computes.
+///
+/// Unsigned operands use the unsigned circuit directly. Signed operands are
+/// divided by magnitude, and the signs are restored afterwards: the quotient is
+/// negative when the operand signs differ, and the remainder takes the sign of
+/// the dividend, as Rust's `%` does. Where the division is undefined (a zero
+/// divisor, or `MIN / -1` for signed operands), the VC for that condition fails,
+/// so the value is not relied upon there.
+fn signed_division(a: &BvExpr, b: &BvExpr, remainder: bool) -> BvExpr {
     let w = a.width();
-    let wide = 2 * w;
-    let mut fresh = |width: u8| {
-        let id = *next;
-        *next += 1;
-        BvExpr::Var { id, width }
+    let sign = |e: &BvExpr| BvExpr::Extract {
+        arg: Box::new(e.clone()),
+        hi: w - 1,
+        lo: w - 1,
     };
-    let q = fresh(w);
-    let rm = fresh(w);
-    let zero = BvExpr::Const { width: w, value: 0 };
-
-    let mut guard = vec![Formula::Not(Box::new(Formula::Eq(b.clone(), zero.clone())))];
-    if signed {
-        let min = BvExpr::Const {
-            width: w,
-            value: 1u128 << (w - 1),
-        };
-        let minus_one = BvExpr::Const {
-            width: w,
-            value: all_ones(w),
-        };
-        guard.push(Formula::Not(Box::new(Formula::And(vec![
-            Formula::Eq(a.clone(), min),
-            Formula::Eq(b.clone(), minus_one),
-        ]))));
-    }
-
-    let widen = |e: BvExpr| BvExpr::Extend {
-        arg: Box::new(e),
-        width: wide,
-        signed,
+    let negative = |e: &BvExpr| Formula::Eq(sign(e), BvExpr::Const { width: 1, value: 1 });
+    let magnitude = |e: &BvExpr| BvExpr::Ite {
+        cond: Box::new(negative(e)),
+        then: Box::new(BvExpr::Neg(Box::new(e.clone()))),
+        els: Box::new(e.clone()),
     };
-    let product = BvExpr::Bin {
-        op: BvOp::Add,
-        lhs: Box::new(BvExpr::Bin {
-            op: BvOp::Mul,
-            lhs: Box::new(widen(q.clone())),
-            rhs: Box::new(widen(b.clone())),
-        }),
-        rhs: Box::new(widen(rm.clone())),
+    let unsigned_div = |rem: bool| BvExpr::Div {
+        num: Box::new(magnitude(a)),
+        den: Box::new(magnitude(b)),
+        signed: false,
+        remainder: rem,
     };
-    let mut defining = vec![Formula::Eq(product, widen(a.clone()))];
-    if signed {
-        let sign = |e: BvExpr| BvExpr::Extract {
-            arg: Box::new(e),
-            hi: w - 1,
-            lo: w - 1,
-        };
-        // The remainder is zero or takes the dividend's sign.
-        defining.push(Formula::Or(vec![
-            Formula::Eq(rm.clone(), zero),
-            Formula::Eq(sign(rm.clone()), sign(a.clone())),
-        ]));
-        // |r| < |b|, measured in double width so that negation cannot wrap.
-        let abs_wide = |e: BvExpr| {
-            let x = widen(e);
-            let msb_wide = 1u128 << (wide - 1);
-            let negative = Formula::Ult(
-                BvExpr::Bin {
-                    op: BvOp::Xor,
-                    lhs: Box::new(x.clone()),
-                    rhs: Box::new(BvExpr::Const {
-                        width: wide,
-                        value: msb_wide,
-                    }),
-                },
-                BvExpr::Const {
-                    width: wide,
-                    value: msb_wide,
-                },
-            );
-            BvExpr::Ite {
-                cond: Box::new(negative),
-                then: Box::new(BvExpr::Neg(Box::new(x.clone()))),
-                els: Box::new(x),
-            }
-        };
-        defining.push(Formula::Ult(abs_wide(rm.clone()), abs_wide(b.clone())));
+    if remainder {
+        let r = unsigned_div(true);
+        BvExpr::Ite {
+            cond: Box::new(negative(a)),
+            then: Box::new(BvExpr::Neg(Box::new(r.clone()))),
+            els: Box::new(r),
+        }
     } else {
-        defining.push(Formula::Ult(rm.clone(), b.clone()));
+        let q = unsigned_div(false);
+        let differ = Formula::Eq(
+            BvExpr::Bin {
+                op: BvOp::Xor,
+                lhs: Box::new(sign(a)),
+                rhs: Box::new(sign(b)),
+            },
+            BvExpr::Const { width: 1, value: 1 },
+        );
+        BvExpr::Ite {
+            cond: Box::new(differ),
+            then: Box::new(BvExpr::Neg(Box::new(q.clone()))),
+            els: Box::new(q),
+        }
     }
-
-    let definition = Formula::Or(vec![
-        Formula::Not(Box::new(Formula::And(guard))),
-        Formula::And(defining),
-    ]);
-    (if remainder { rm } else { q }, definition)
 }
 
 fn all_ones(width: u8) -> u128 {
@@ -263,11 +214,19 @@ impl Lowering {
                 signed,
                 remainder,
             } => {
-                let (result, definition) =
-                    division_definition(&mut self.next, num, den, *signed, *remainder);
-                let constraint = self.formula(&definition)?;
-                self.side.push(constraint);
-                self.expr(&result)
+                if *signed {
+                    let expr = signed_division(num, den, *remainder);
+                    self.expr(&expr)
+                } else {
+                    let a = self.expr(num)?;
+                    let b = self.expr(den)?;
+                    let term = if *remainder {
+                        BvTerm::urem(a, b)
+                    } else {
+                        BvTerm::udiv(a, b)
+                    };
+                    term.map_or_else(|| fail("division of this width"), Ok)
+                }
             }
             BvExpr::Ite { cond, then, els } => {
                 let width = e.width();
@@ -431,7 +390,7 @@ mod tests {
             other => panic!("expected overflow, got {other:?}"),
         }
         match verdict("fn m(x: i64) -> i64 { x.abs() }") {
-            Verdict::Counterexample { vc, witness } => {
+            Verdict::Counterexample { vc, witness, .. } => {
                 assert!(vc.contains("abs"), "{vc}");
                 assert_eq!(witness, vec![("x".into(), "-9223372036854775808".into())]);
             }
@@ -455,7 +414,7 @@ mod tests {
     #[test]
     fn decides_64_bit_multiplication_overflow() {
         match verdict("fn m(x: u64, y: u64) -> u64 { x * y }") {
-            Verdict::Counterexample { vc, witness } => {
+            Verdict::Counterexample { vc, witness, .. } => {
                 assert!(vc.contains("`*`"), "{vc}");
                 assert_eq!(witness.len(), 2);
             }
@@ -476,7 +435,7 @@ mod tests {
     #[test]
     fn division_by_zero_is_a_counterexample_with_zero_divisor() {
         match verdict("fn q(a: u8, b: u8) -> u8 { a / b }") {
-            Verdict::Counterexample { vc, witness } => {
+            Verdict::Counterexample { vc, witness, .. } => {
                 assert!(vc.contains("division by zero"), "{vc}");
                 assert!(
                     witness.contains(&("b".to_owned(), "0".to_owned())),
@@ -527,6 +486,47 @@ mod tests {
             ),
             Verdict::Proven
         );
+    }
+
+    #[test]
+    fn signed_quotient_sign_follows_the_operands() {
+        // The quotient is negative exactly when the operand signs differ, or
+        // it is zero. This holds for every operand pair with the divisor
+        // defined, and it does not depend on the magnitude circuit.
+        assert_eq!(
+            verdict(
+                "#[requires(b != 0)] #[requires(a != -128 || b != -1)] \
+                 #[ensures(result == 0 || (result < 0) == ((a < 0) != (b < 0)))] \
+                 fn q(a: i8, b: i8) -> i8 { a / b }"
+            ),
+            Verdict::Proven
+        );
+    }
+
+    #[test]
+    fn signed_remainder_takes_the_dividend_sign() {
+        assert_eq!(
+            verdict(
+                "#[requires(b != 0)] #[requires(a != -128 || b != -1)] \
+                 #[ensures(result == 0 || (result < 0) == (a < 0))] \
+                 fn r(a: i8, b: i8) -> i8 { a % b }"
+            ),
+            Verdict::Proven
+        );
+    }
+
+    #[test]
+    fn a_wrong_signed_sign_rule_is_refuted() {
+        // The rule for the remainder is false for a negative divisor in
+        // general, so the engine must find a counterexample.
+        assert!(matches!(
+            verdict(
+                "#[requires(b != 0)] #[requires(a != -128 || b != -1)] \
+                 #[ensures(result == 0 || (result < 0) == (b < 0))] \
+                 fn r(a: i8, b: i8) -> i8 { a % b }"
+            ),
+            Verdict::Counterexample { .. }
+        ));
     }
 
     #[test]
