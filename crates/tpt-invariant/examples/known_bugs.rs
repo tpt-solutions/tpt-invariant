@@ -4,6 +4,8 @@
 //! in. The tests that check this corpus are in
 //! `crates/tpt-invariant-cli/tests/cli.rs`.
 
+#![allow(clippy::must_use_candidate)] // Demo functions are called from `main` for their output.
+
 use tpt_invariant::contracts::{ensures, invariant, requires};
 
 /// Overflows at `u8::MAX`.
