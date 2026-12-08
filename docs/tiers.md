@@ -65,6 +65,13 @@ When the gate does not trip, the result is `bounded`. Under `--prove`, the
 message says that the inductive step did not hold. With `--strict`, a bounded
 result exits with code 2, so a CI job can require full proofs.
 
+## Callees
+
+A proof can depend on callee contracts (see [contracts.md](contracts.md#calls)).
+The CLI checks every contracted function first. A proven function that uses an
+unproven callee is then reported as `unsupported`, so a proof never rests on an
+unverified contract.
+
 ## Backends
 
 - **Default:** exhaustive enumeration of every assignment. It is exact, but

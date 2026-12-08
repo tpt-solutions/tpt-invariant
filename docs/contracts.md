@@ -93,10 +93,41 @@ compound assignment, `if`/`else`, `while`, `loop` with `break` and `continue`,
 `panic!`, `as` casts between integers and `bool`, and the methods `abs`, `min`,
 `max`, `wrapping_add`, `wrapping_sub` and `wrapping_mul`.
 
-Not yet supported, and reported as unsupported: calls to other functions,
-generics, `const fn`, `async fn`, `unsafe fn`, `extern` functions, `self`
-methods, heap data (arrays, slices, `Vec`, structs, enums), and integers wider
-than 64 bits.
+### Calls
+
+A call to a free function in the same crate that has a contract is verified
+through that contract, which is modular verification. An associated function
+of an inherent `impl` block is named by its type, so `Counter::bump(x)` uses
+the contract of `bump` in `impl Counter`, and `Self::bump(x)` inside that impl
+means the same. Trait impls and generic impls are not in the table, so calls
+through them are `unsupported`.
+
+The rules below apply to both kinds of call:
+
+- its `requires` clauses are asserted at the call, with the arguments
+  substituted for its parameters;
+- its result is an arbitrary value of the return type, and its `ensures`
+  clauses are assumed about it. Each call gets its own value.
+
+So the caller can rely on the callee's `ensures`, and nothing more. Two rules
+follow from this:
+
+- **A caller's proof assumes its callees.** If a callee is not proven (it is
+  bounded, unsupported, or has a counterexample), any caller that is proven
+  because of it is reported as `unsupported`, with the callee named. The check
+  repeats through chains of callers.
+- **Recursion uses the contract too.** A recursive call assumes the function's
+  own contract. A proof therefore shows that the postconditions hold and that
+  no panic occurs, assuming the calls return. It does not show termination.
+
+Functions outside the same crate, and functions whose names are defined more
+than once in the crate, are not in the contract table. A call to one of them
+is `unsupported`, and so is a call whose argument count does not match.
+
+Not yet supported, and reported as unsupported: generics, `const fn`, `async
+fn`, `unsafe fn`, `extern` functions, `self` methods (a method is checked only
+as an associated function, with no receiver), heap data (arrays,
+slices, `Vec`, structs, enums), and integers wider than 64 bits.
 
 The verdict for an unsupported function is `unsupported`, and it exits with
 code 2.
