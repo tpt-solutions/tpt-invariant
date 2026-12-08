@@ -18,7 +18,9 @@ fn fixture(name: &str, src: &str) -> PathBuf {
     std::fs::write(
         dir.join("Cargo.toml"),
         // An empty `[workspace]` keeps cargo from looking for a parent workspace.
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"
+        ),
     )
     .expect("fixture manifest");
     std::fs::write(dir.join("src/lib.rs"), src).expect("fixture source");
@@ -74,13 +76,13 @@ fn the_text_report_for_the_known_bugs_is_stable() {
     assert_eq!(code(&output), 1);
     assert_eq!(
         stdout(&output),
-        "fn increment: counterexample: arithmetic overflow in `+` on u8\n\
+        "fn increment: counterexample: arithmetic overflow in `+` on u8 (at src/lib.rs:14)\n\
          \x20   x = 255\n\
-         fn add_ten: counterexample: assertion `ensures result < 100` may fail\n\
+         fn add_ten: counterexample: assertion `ensures result < 100` may fail (at src/lib.rs:21)\n\
          \x20   x = 90\n\
-         fn quotient: counterexample: division by zero in `/`\n\
+         fn quotient: counterexample: division by zero in `/` (at src/lib.rs:27)\n\
          \x20   b = 0\n\
-         fn stops_early: counterexample: assertion `invariant i < 10` may fail\n\
+         fn stops_early: counterexample: assertion `invariant i < 10` may fail (at src/lib.rs:34)\n\
          4 function(s): 0 proven, 4 other\n"
     );
 }
@@ -95,9 +97,10 @@ fn the_default_report_for_the_example_corpus_is_stable() {
         "fn max: proven\n\
          fn abs: proven\n\
          fn cap: proven\n\
+         fn double_capped: proven\n\
          fn count_up: bounded verification up to k=50; a loop reached the bound\n\
          fn gcd: bounded verification up to k=50; a loop reached the bound\n\
-         5 function(s): 3 proven, 2 other\n"
+         6 function(s): 4 proven, 2 other\n"
     );
 }
 
@@ -107,7 +110,7 @@ fn prove_upgrades_the_loop_with_an_inductive_invariant() {
     let output = check(&dir, &["--prove"]);
     assert_eq!(code(&output), 0, "{}", stdout(&output));
     assert!(stdout(&output).contains("fn count_up: proven"));
-    assert!(stdout(&output).ends_with("5 function(s): 5 proven, 0 other\n"));
+    assert!(stdout(&output).ends_with("6 function(s): 6 proven, 0 other\n"));
 }
 
 #[test]
@@ -140,8 +143,15 @@ fn json_reports_each_status_and_the_witness() {
     assert_eq!(code(&output), 1);
     let text = stdout(&output);
     assert!(text.starts_with("[{\"name\":\"increment\",\"status\":\"counterexample\""));
-    assert!(text.contains("\"witness\":[{\"name\":\"x\",\"value\":\"255\"}]"), "{text}");
+    assert!(
+        text.contains("\"witness\":[{\"name\":\"x\",\"value\":\"255\"}]"),
+        "{text}"
+    );
     assert!(text.contains("\"name\":\"stops_early\",\"status\":\"counterexample\""));
+    assert!(
+        text.contains("\"file\":\"src/lib.rs\",\"line\":14}"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -150,7 +160,8 @@ fn an_unknown_package_is_an_internal_error() {
     let output = check(&dir, &["-p", "no-such-package"]);
     assert_eq!(code(&output), 3);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("no workspace package named `no-such-package`"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("no workspace package named `no-such-package`"),
     );
 }
 
@@ -159,5 +170,47 @@ fn the_function_filter_checks_one_function() {
     let dir = fixture("filter", CONTRACTS);
     let output = check(&dir, &["--function", "max"]);
     assert_eq!(code(&output), 0);
-    assert_eq!(stdout(&output), "fn max: proven\n1 function(s): 1 proven, 0 other\n");
+    assert_eq!(
+        stdout(&output),
+        "fn max: proven\n1 function(s): 1 proven, 0 other\n"
+    );
+}
+
+#[test]
+fn a_proof_that_relies_on_an_unproven_callee_is_downgraded() {
+    // `outer` has no VCs of its own, but it uses `inner`'s contract. `inner`
+    // is only bounded (its loop runs 200 times), so `outer` is not proven.
+    let dir = fixture(
+        "downgrade",
+        "#[requires(true)] fn inner(x: u8) -> u8 { let mut i: u8 = 0; while i < 200 { i += 1; } i }\n\
+         #[requires(true)] fn outer(x: u8) -> u8 { inner(x) }",
+    );
+    let output = check(&dir, &[]);
+    assert_eq!(code(&output), 2, "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("fn inner: bounded"), "{text}");
+    assert!(
+        text.contains(
+            "fn outer: unsupported: relies on the contract of `inner`, which is not proven"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn associated_functions_are_reported_and_called_by_their_path() {
+    let src = "pub struct Counter;\n\
+               impl Counter {\n\
+               \x20   #[requires(x < 100)]\n\
+               \x20   #[ensures(result > x)]\n\
+               \x20   pub fn bump(x: u8) -> u8 { x + 1 }\n\
+               }\n\
+               #[requires(a < 100)]\n\
+               pub fn outer(a: u8) -> u8 { Counter::bump(a) }\n";
+    let dir = fixture("associated", src);
+    let output = check(&dir, &[]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("fn Counter::bump: proven"), "{text}");
+    assert!(text.contains("fn outer: proven"), "{text}");
 }

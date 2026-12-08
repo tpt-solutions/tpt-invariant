@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use tpt_invariant_core::lower::{contracted_fns, lower_fn};
+use tpt_invariant_core::lower::{Contracts, lower_verifiable, verifiable_fns};
 use tpt_invariant_core::solver::Enumerate;
 use tpt_invariant_core::source::load_crate;
 use tpt_invariant_core::symbolic::Options;
@@ -197,6 +197,28 @@ fn crate_roots(package: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
 struct FnReport {
     name: String,
     verdict: Verdict,
+    /// The functions whose contracts this one's verdict assumes.
+    callees: Vec<String>,
+    /// The file the function is in, relative to the package directory.
+    file: Option<String>,
+}
+
+/// A file path for the report: relative to `base` when possible, with forward
+/// slashes so the output does not depend on the platform.
+fn display_path(file: &str, base: Option<&Path>) -> String {
+    let path = Path::new(file);
+    let relative = base.and_then(|b| path.strip_prefix(b).ok()).unwrap_or(path);
+    relative.display().to_string().replace('\\', "/")
+}
+
+/// The `file:line` of a counterexample, when both are known.
+fn location(report: &FnReport) -> Option<(String, u32)> {
+    match (&report.verdict, &report.file) {
+        (Verdict::Counterexample { line, .. }, Some(file)) if *line > 0 => {
+            Some((file.clone(), *line))
+        }
+        _ => None,
+    }
 }
 
 /// The bound and mode that `check` runs at.
@@ -214,21 +236,75 @@ fn check_options(args: &CheckArgs) -> Options {
 
 fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
     let file = load_crate(root)?;
+    // The package directory is two levels above `src/lib.rs` (or `src/main.rs`).
+    let base = root.parent().and_then(Path::parent).or(root.parent());
     let opts = check_options(args);
+    let gate = args.prove.then(|| Duration::from_secs(args.timeout));
+    let contracted = verifiable_fns(&file.items);
+    let contracts = Contracts::from_verifiable(&contracted);
+    // Every contracted function is verified, even under `--function`, since a
+    // caller's verdict depends on its callees.
     let mut reports = Vec::new();
-    for func in contracted_fns(&file.items) {
-        let name = func.sig.ident.to_string();
-        if args.function.as_deref().is_some_and(|only| only != name) {
-            continue;
-        }
-        let gate = args.prove.then(|| Duration::from_secs(args.timeout));
-        let verdict = match lower_fn(func) {
-            Ok(body) => decide(&body, &opts, gate),
-            Err(err) => Verdict::Unsupported(err.to_string()),
+    for func in &contracted {
+        let (verdict, callees, file) = match lower_verifiable(func, &contracts) {
+            Ok(body) => {
+                let verdict = decide(&body, &opts, gate);
+                let file = body.file.as_deref().map(|f| display_path(f, base));
+                (verdict, body.assumed_callees, file)
+            }
+            Err(err) => (Verdict::Unsupported(err.to_string()), Vec::new(), None),
         };
-        reports.push(FnReport { name, verdict });
+        reports.push(FnReport {
+            name: func.name.clone(),
+            verdict,
+            callees,
+            file,
+        });
     }
+    require_callees_proven(&mut reports);
+    reports.retain(|report| {
+        args.function
+            .as_deref()
+            .is_none_or(|only| only == report.name)
+    });
     Ok(reports)
+}
+
+/// A proof that assumes a callee's contract holds only if the callee is
+/// proven. Each proven function that uses an unproven callee is downgraded to
+/// unsupported. This repeats until nothing changes, so a chain of callers is
+/// downgraded too.
+fn require_callees_proven(reports: &mut [FnReport]) {
+    loop {
+        let proven: std::collections::BTreeMap<String, bool> = reports
+            .iter()
+            .map(|report| {
+                (
+                    report.name.clone(),
+                    matches!(report.verdict, Verdict::Proven),
+                )
+            })
+            .collect();
+        let mut changed = false;
+        for report in reports.iter_mut() {
+            if !matches!(report.verdict, Verdict::Proven) {
+                continue;
+            }
+            let unproven = report
+                .callees
+                .iter()
+                .find(|callee| proven.get(*callee) == Some(&false));
+            if let Some(callee) = unproven {
+                report.verdict = Verdict::Unsupported(format!(
+                    "relies on the contract of `{callee}`, which is not proven"
+                ));
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Exit code for a set of reports. A counterexample wins over a gate or an
@@ -246,8 +322,8 @@ fn exit_code(reports: &[FnReport], strict: bool) -> u8 {
     code
 }
 
-fn describe(verdict: &Verdict, prove: bool) -> String {
-    match verdict {
+fn describe(report: &FnReport, prove: bool) -> String {
+    match &report.verdict {
         Verdict::Proven => "proven".to_owned(),
         Verdict::VerifiedBounded { bound } => {
             let note = if prove {
@@ -257,7 +333,10 @@ fn describe(verdict: &Verdict, prove: bool) -> String {
             };
             format!("bounded verification up to k={bound}{note}")
         }
-        Verdict::Counterexample { vc, .. } => format!("counterexample: {vc}"),
+        Verdict::Counterexample { vc, .. } => match location(report) {
+            Some((file, line)) => format!("counterexample: {vc} (at {file}:{line})"),
+            None => format!("counterexample: {vc}"),
+        },
         Verdict::Unsupported(why) => format!("unsupported: {why}"),
         Verdict::Unknown(reason) => format!("unknown: {reason:?}"),
     }
@@ -265,7 +344,7 @@ fn describe(verdict: &Verdict, prove: bool) -> String {
 
 fn print_text(reports: &[FnReport], prove: bool) {
     for report in reports {
-        println!("fn {}: {}", report.name, describe(&report.verdict, prove));
+        println!("fn {}: {}", report.name, describe(report, prove));
         if let Verdict::Counterexample { witness, .. } = &report.verdict {
             for (name, value) in witness {
                 println!("    {name} = {value}");
@@ -330,11 +409,17 @@ fn print_json(reports: &[FnReport], prove: bool) {
                 Verdict::Unsupported(_) => ("unsupported", String::new()),
                 Verdict::Unknown(_) => ("unknown", String::new()),
             };
+            let location = match location(report) {
+                Some((file, line)) => {
+                    format!(",\"file\":{},\"line\":{line}", json_string(&file))
+                }
+                None => String::new(),
+            };
             format!(
-                "{{\"name\":{},\"status\":{},\"detail\":{}{witness}}}",
+                "{{\"name\":{},\"status\":{},\"detail\":{}{witness}{location}}}",
                 json_string(&report.name),
                 json_string(status),
-                json_string(&describe(&report.verdict, prove)),
+                json_string(&describe(report, prove)),
             )
         })
         .collect();
@@ -414,4 +499,3 @@ mod tests {
         assert!(Cli::try_parse_from(["cargo-invariant", "check", "--bound", "100"]).is_ok());
     }
 }
-
