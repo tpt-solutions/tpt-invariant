@@ -59,9 +59,18 @@ impl Solver for TptSolver {
         formulas.push(root);
         let var_count = lowering.next;
 
-        let answer = match solve_with_timeout(var_count, formulas.clone(), self.fuel, timeout) {
-            Solved::Answer(answer) => answer,
-            Solved::TimedOut => return Outcome::Unknown(UnknownReason::Timeout),
+        let fuel = self.fuel;
+        let job_formulas = formulas.clone();
+        let answer = match run_limited(timeout, move || {
+            solve_bv_formulas(var_count, &job_formulas, fuel)
+        }) {
+            Limited::Done(answer) => answer,
+            Limited::TimedOut => return Outcome::Unknown(UnknownReason::Timeout),
+            Limited::Failed => {
+                return Outcome::Unknown(UnknownReason::Unsupported(
+                    "the solver stopped without an answer".into(),
+                ));
+            }
         };
         match answer {
             Some(BvOutcome::Sat(model)) => {
@@ -93,43 +102,42 @@ impl Solver for TptSolver {
     }
 }
 
-/// What a timed solve produced.
-enum Solved {
-    /// The engine's answer, or `None` when it gave up on its budget.
-    Answer(Option<BvOutcome>),
-    /// The timeout passed before the engine answered.
+/// What a limited run produced.
+enum Limited<T> {
+    /// The job finished with this value.
+    Done(T),
+    /// The limit passed before the job finished.
     TimedOut,
+    /// The job panicked before it produced a value.
+    Failed,
 }
 
-/// Solves `formulas` within `limit`, when one is given.
+/// Runs `job` within `limit`, when one is given.
 ///
 /// `tpt-solver-core` has no way to stop a running solve, so with a limit the
-/// solve runs on a worker thread and its answer is abandoned after the limit.
+/// job runs on a worker thread and its answer is abandoned after the limit.
 /// The worker keeps using CPU until its conflict budget runs out, and the
 /// answer is then dropped. The cost is bounded by that budget, not unbounded.
-/// Without a limit the solve runs on the calling thread.
-fn solve_with_timeout(
-    var_count: u32,
-    formulas: Vec<BvFormula>,
-    fuel: u64,
+/// Without a limit the job runs on the calling thread.
+fn run_limited<T: Send + 'static>(
     limit: Option<Duration>,
-) -> Solved {
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Limited<T> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
 
     let Some(limit) = limit else {
-        return Solved::Answer(solve_bv_formulas(var_count, &formulas, fuel));
+        return Limited::Done(job());
     };
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
         // The receiver may already be gone after a timeout. Then the answer is
         // simply dropped.
-        let _ = sender.send(solve_bv_formulas(var_count, &formulas, fuel));
+        let _ = sender.send(job());
     });
     match receiver.recv_timeout(limit) {
-        Ok(answer) => Solved::Answer(answer),
-        Err(RecvTimeoutError::Timeout) => Solved::TimedOut,
-        // The worker panicked before it sent an answer.
-        Err(RecvTimeoutError::Disconnected) => Solved::Answer(None),
+        Ok(value) => Limited::Done(value),
+        Err(RecvTimeoutError::Timeout) => Limited::TimedOut,
+        Err(RecvTimeoutError::Disconnected) => Limited::Failed,
     }
 }
 
