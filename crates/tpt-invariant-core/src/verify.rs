@@ -70,7 +70,7 @@ where
             Ok(query) => query,
             Err(err) => return Verdict::Unsupported(err.0),
         };
-        match solver.check(&query, None) {
+        match solver.check(&query, opts.query_timeout) {
             Outcome::Unsat => {}
             Outcome::Sat(model) => {
                 return Verdict::Counterexample {
@@ -244,6 +244,7 @@ mod tests {
         let opts = Options {
             bound: 5,
             max_paths: 10_000,
+            query_timeout: None,
         };
         assert_eq!(
             verify(
@@ -357,6 +358,7 @@ mod tests {
         let opts = Options {
             bound,
             max_paths: 10_000,
+            query_timeout: None,
         };
         verify_unbounded(
             &body,

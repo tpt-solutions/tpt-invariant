@@ -45,7 +45,8 @@ argument is one-step k-induction on the loop header:
    function, so `ensures` clauses on the way out are checked too.
 
 If every step VC is unsatisfiable, the function is `proven`. Each query has the
-`--timeout` gate (default 2 seconds). A step that fails or times out is not a
+`--timeout` limit (default 2 seconds), in every tier. A query past it is
+`unknown`, and it never counts as verified. A step that fails or times out is not a
 counterexample, because the arbitrary start state may not be reachable. The
 result stays `bounded`.
 

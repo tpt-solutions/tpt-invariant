@@ -366,6 +366,7 @@ fn a_proven_function_never_fails_on_any_input() {
     let opts = Options {
         bound: 10,
         max_paths: 256,
+        query_timeout: None,
     };
     for item in contracted_fns(&file.items) {
         let body = lower_fn_with(item, &contracts).expect("example source lowers");

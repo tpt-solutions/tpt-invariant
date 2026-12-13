@@ -41,8 +41,10 @@ impl Solver for TptSolver {
     type Query = Query;
     type Model = Assignment;
 
-    /// The timeout is not used. The conflict budget bounds the work instead.
-    fn check(&mut self, query: &Query, _timeout: Option<Duration>) -> Outcome<Assignment> {
+    /// The conflict budget bounds the work. With a timeout, the engine runs on a
+    /// worker thread and the answer is abandoned once the timeout passes. See
+    /// [`solve_with_timeout`] for the cost of that.
+    fn check(&mut self, query: &Query, timeout: Option<Duration>) -> Outcome<Assignment> {
         let original: Vec<u32> = query.vars().keys().copied().collect();
         let first_fresh = original.iter().max().map_or(0, |m| m + 1);
         let mut lowering = Lowering {
@@ -57,7 +59,11 @@ impl Solver for TptSolver {
         formulas.push(root);
         let var_count = lowering.next;
 
-        match solve_bv_formulas(var_count, &formulas, self.fuel) {
+        let answer = match solve_with_timeout(var_count, formulas.clone(), self.fuel, timeout) {
+            Solved::Answer(answer) => answer,
+            Solved::TimedOut => return Outcome::Unknown(UnknownReason::Timeout),
+        };
+        match answer {
             Some(BvOutcome::Sat(model)) => {
                 if check_bv_formula_model(&formulas, &model, var_count) != Kernel::Accept {
                     return Outcome::Unknown(UnknownReason::Unsupported(
@@ -84,6 +90,46 @@ impl Solver for TptSolver {
             }
             None => Outcome::Unknown(UnknownReason::ResourceLimit),
         }
+    }
+}
+
+/// What a timed solve produced.
+enum Solved {
+    /// The engine's answer, or `None` when it gave up on its budget.
+    Answer(Option<BvOutcome>),
+    /// The timeout passed before the engine answered.
+    TimedOut,
+}
+
+/// Solves `formulas` within `limit`, when one is given.
+///
+/// `tpt-solver-core` has no way to stop a running solve, so with a limit the
+/// solve runs on a worker thread and its answer is abandoned after the limit.
+/// The worker keeps using CPU until its conflict budget runs out, and the
+/// answer is then dropped. The cost is bounded by that budget, not unbounded.
+/// Without a limit the solve runs on the calling thread.
+fn solve_with_timeout(
+    var_count: u32,
+    formulas: Vec<BvFormula>,
+    fuel: u64,
+    limit: Option<Duration>,
+) -> Solved {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let Some(limit) = limit else {
+        return Solved::Answer(solve_bv_formulas(var_count, &formulas, fuel));
+    };
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        // The receiver may already be gone after a timeout. Then the answer is
+        // simply dropped.
+        let _ = sender.send(solve_bv_formulas(var_count, &formulas, fuel));
+    });
+    match receiver.recv_timeout(limit) {
+        Ok(answer) => Solved::Answer(answer),
+        Err(RecvTimeoutError::Timeout) => Solved::TimedOut,
+        // The worker panicked before it sent an answer.
+        Err(RecvTimeoutError::Disconnected) => Solved::Answer(None),
     }
 }
 
@@ -377,6 +423,7 @@ mod tests {
             Verdict::Counterexample {
                 vc: "arithmetic overflow in `+` on u64".into(),
                 witness: vec![("x".into(), "18446744073709551615".into())],
+                line: 1,
             }
         );
     }

@@ -70,20 +70,81 @@ fn a_counterexample_exits_one_with_its_witness() {
 }
 
 #[test]
+fn a_counterexample_shows_its_source_line_with_a_marker() {
+    let dir = fixture("snippet", KNOWN_BUGS);
+    let output = check(&dir, &["--function", "increment", "--color", "never"]);
+    let text = stdout(&output);
+    assert!(text.contains("| "), "{text}");
+    let marked = text
+        .lines()
+        .find(|l| l.contains('^'))
+        .unwrap_or_else(|| panic!("no caret line in {text}"));
+    assert!(marked.contains(" | "), "caret sits in the gutter: {text}");
+    assert!(!text.contains('\x1b'), "colour off: {text}");
+}
+
+#[test]
+fn colour_is_on_only_when_forced_or_on_a_terminal() {
+    let dir = fixture("colour", KNOWN_BUGS);
+    let forced = stdout(&check(
+        &dir,
+        &["--function", "increment", "--color", "always"],
+    ));
+    assert!(forced.contains("\x1b[31m"), "{forced}");
+    // The captured output is a pipe, so `auto` must not colour it.
+    let auto = stdout(&check(&dir, &["--function", "increment"]));
+    assert!(!auto.contains('\x1b'), "{auto}");
+    // JSON stays plain even when colour is forced.
+    let json = stdout(&check(
+        &dir,
+        &[
+            "--function",
+            "increment",
+            "--format",
+            "json",
+            "--color",
+            "always",
+        ],
+    ));
+    assert!(!json.contains('\x1b'), "{json}");
+}
+
+#[test]
 fn the_text_report_for_the_known_bugs_is_stable() {
     let dir = fixture("known_bugs_text", KNOWN_BUGS);
     let output = check(&dir, &[]);
     assert_eq!(code(&output), 1);
     assert_eq!(
         stdout(&output),
-        "fn increment: counterexample: arithmetic overflow in `+` on u8 (at src/lib.rs:14)\n\
-         \x20   x = 255\n\
-         fn add_ten: counterexample: assertion `ensures result < 100` may fail (at src/lib.rs:21)\n\
-         \x20   x = 90\n\
-         fn quotient: counterexample: division by zero in `/` (at src/lib.rs:27)\n\
-         \x20   b = 0\n\
-         fn stops_early: counterexample: assertion `invariant i < 10` may fail (at src/lib.rs:34)\n\
-         4 function(s): 0 proven, 4 other\n"
+        r"fn increment: counterexample: arithmetic overflow in `+` on u8 (at src/lib.rs:14)
+    12 | #[requires(true)]
+    13 | pub fn increment(x: u8) -> u8 {
+    14 |     x + 1
+       |     ^^^^^
+    15 | }
+    x = 255
+fn add_ten: counterexample: assertion `ensures result < 100` may fail (at src/lib.rs:21)
+    19 | #[ensures(result < 100)]
+    20 | pub fn add_ten(x: u8) -> u8 {
+    21 |     x + 10
+       |     ^^^^^^
+    22 | }
+    x = 90
+fn quotient: counterexample: division by zero in `/` (at src/lib.rs:27)
+    25 | #[requires(true)]
+    26 | pub fn quotient(a: i8, b: i8) -> i8 {
+    27 |     a / b
+       |     ^^^^^
+    28 | }
+    b = 0
+fn stops_early: counterexample: assertion `invariant i < 10` may fail (at src/lib.rs:34)
+    32 | pub fn stops_early() -> u8 {
+    33 |     let mut i: u8 = 0;
+    34 |     while i < 20 {
+       |     ^^^^^^^^^^^^^^
+    35 |         invariant!(i < 10);
+4 function(s): 0 proven, 4 other
+"
     );
 }
 

@@ -792,13 +792,22 @@ impl Solver for Enumerate {
     type Query = Query;
     type Model = Assignment;
 
-    fn check(&mut self, query: &Query, _timeout: Option<Duration>) -> Outcome<Assignment> {
+    fn check(&mut self, query: &Query, timeout: Option<Duration>) -> Outcome<Assignment> {
         let vars: Vec<(u32, u8)> = query.vars().into_iter().collect();
         let total: u32 = vars.iter().map(|(_, width)| u32::from(*width)).sum();
         if total > self.max_bits {
             return Outcome::Unknown(UnknownReason::ResourceLimit);
         }
+        let started = std::time::Instant::now();
         for code in 0u128..(1u128 << total) {
+            // The clock is read once per 1024 assignments, so the check costs
+            // little next to evaluating the formula.
+            if let Some(limit) = timeout
+                && code % 1024 == 0
+                && started.elapsed() >= limit
+            {
+                return Outcome::Unknown(UnknownReason::Timeout);
+            }
             let mut env = BTreeMap::new();
             let mut shift = 0u32;
             for (id, width) in &vars {
@@ -1035,6 +1044,28 @@ mod tests {
     fn enumeration_proves_a_safe_function() {
         assert_eq!(
             check_program("fn h(x: u8) -> u8 { x / 2 }", &Options::default()),
+            Outcome::Unsat
+        );
+    }
+
+    #[test]
+    fn enumeration_gives_up_at_the_timeout() {
+        let body = lower_src("fn h(x: u8) -> u8 { let y = x / 2; assert!(y <= x); y }");
+        let types = infer_types(&body).expect("types infer");
+        let set = generate_vcs(&body, &Options::default()).expect("supported");
+        assert!(!set.vcs.is_empty(), "the assert gives a VC");
+        let query = vc_query(&types, &set.vcs[0]).expect("translates");
+        let mut solver = Enumerate { max_bits: 16 };
+        // Without a timeout the search runs to its answer.
+        assert_eq!(solver.check(&query, None), Outcome::Unsat);
+        // A zero timeout has already passed at the first clock check.
+        assert_eq!(
+            solver.check(&query, Some(Duration::ZERO)),
+            Outcome::Unknown(UnknownReason::Timeout)
+        );
+        // A generous timeout does not change the answer.
+        assert_eq!(
+            solver.check(&query, Some(Duration::from_secs(3600))),
             Outcome::Unsat
         );
     }

@@ -314,6 +314,10 @@ pub struct Options {
     pub bound: u32,
     /// The most paths explored before giving up.
     pub max_paths: usize,
+    /// The wall-clock limit for each solver query in the bounded tier. A query
+    /// past it is `Unknown`, so the function is not reported as verified. `None`
+    /// leaves queries unlimited.
+    pub query_timeout: Option<std::time::Duration>,
 }
 
 impl Default for Options {
@@ -321,6 +325,7 @@ impl Default for Options {
         Self {
             bound: 50,
             max_paths: 10_000,
+            query_timeout: None,
         }
     }
 }
@@ -1233,6 +1238,7 @@ mod tests {
         let opts = Options {
             bound: 5,
             max_paths: 10_000,
+            query_timeout: None,
         };
         let set = generate_vcs(
             &lower_src(

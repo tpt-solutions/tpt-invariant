@@ -7,6 +7,7 @@
 //! - `3`: internal error (including "engine not implemented yet")
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -71,7 +72,8 @@ struct CheckArgs {
     #[arg(long, value_name = "N", default_value_t = DEFAULT_BOUND, value_parser = clap::value_parser!(u32).range(1..))]
     bound: u32,
 
-    /// Wall-clock gate for the inductive step, in seconds.
+    /// Wall-clock limit for each solver query, in seconds. A query past it is
+    /// reported as unknown. Under `--prove` it also gates the inductive step.
     #[arg(long, value_name = "SECS", default_value_t = DEFAULT_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 
@@ -86,12 +88,45 @@ struct CheckArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+
+    /// When to colour the text output. `auto` colours a terminal unless
+    /// `NO_COLOR` is set. Has no effect on `--format json`.
+    #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
     Text,
     Json,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+/// Whether the text output should use ANSI colour codes.
+fn use_color(choice: ColorChoice) -> bool {
+    use std::io::IsTerminal as _;
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => {
+            std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
+        }
+    }
+}
+
+/// Wraps `text` in an ANSI SGR code when `color` is set.
+fn paint(text: &str, sgr: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[{sgr}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// Removes the `invariant` word that `cargo` passes when it runs a
@@ -201,6 +236,8 @@ struct FnReport {
     callees: Vec<String>,
     /// The file the function is in, relative to the package directory.
     file: Option<String>,
+    /// The file the function is in, as loaded, for reading source lines.
+    source: Option<PathBuf>,
 }
 
 /// A file path for the report: relative to `base` when possible, with forward
@@ -231,6 +268,9 @@ fn check_options(args: &CheckArgs) -> Options {
     Options {
         bound,
         max_paths: MAX_PATHS,
+        // Every query gets the `--timeout` limit, so a slow query is reported
+        // as unknown instead of hanging the run.
+        query_timeout: Some(Duration::from_secs(args.timeout)),
     }
 }
 
@@ -246,19 +286,26 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
     // caller's verdict depends on its callees.
     let mut reports = Vec::new();
     for func in &contracted {
-        let (verdict, callees, file) = match lower_verifiable(func, &contracts) {
+        let (verdict, callees, file, source) = match lower_verifiable(func, &contracts) {
             Ok(body) => {
                 let verdict = decide(&body, &opts, gate);
                 let file = body.file.as_deref().map(|f| display_path(f, base));
-                (verdict, body.assumed_callees, file)
+                let source = body.file.as_deref().map(PathBuf::from);
+                (verdict, body.assumed_callees, file, source)
             }
-            Err(err) => (Verdict::Unsupported(err.to_string()), Vec::new(), None),
+            Err(err) => (
+                Verdict::Unsupported(err.to_string()),
+                Vec::new(),
+                None,
+                None,
+            ),
         };
         reports.push(FnReport {
             name: func.name.clone(),
             verdict,
             callees,
             file,
+            source,
         });
     }
     require_callees_proven(&mut reports);
@@ -342,10 +389,58 @@ fn describe(report: &FnReport, prove: bool) -> String {
     }
 }
 
-fn print_text(reports: &[FnReport], prove: bool) {
+/// The source lines around a counterexample's failing line, with a marker
+/// under it. Two lines of context before and one after. `None` when the file
+/// cannot be read or the line is outside it.
+fn snippet(path: &Path, line: u32, color: bool) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let line = line as usize;
+    if line == 0 || line > lines.len() {
+        return None;
+    }
+    let first = line.saturating_sub(2).max(1);
+    let last = (line + 1).min(lines.len());
+    let width = last.to_string().len();
+    let mut out = String::new();
+    for n in first..=last {
+        let body = lines[n - 1];
+        if n == line {
+            let number = paint(&format!("{n:>width$}"), "1", color);
+            let code = paint(body, "1", color);
+            let _ = writeln!(out, "    {number} | {code}");
+            let caret = " ".repeat(body.len() - body.trim_start().len());
+            let marker = paint(
+                &format!("{caret}{}", "^".repeat(body.trim().len().max(1))),
+                "31",
+                color,
+            );
+            let _ = writeln!(out, "    {:>width$} | {marker}", "");
+        } else {
+            let _ = writeln!(out, "    {n:>width$} | {body}");
+        }
+    }
+    Some(out)
+}
+
+fn print_text(reports: &[FnReport], prove: bool, color: bool) {
     for report in reports {
-        println!("fn {}: {}", report.name, describe(report, prove));
-        if let Verdict::Counterexample { witness, .. } = &report.verdict {
+        let sgr = match report.verdict {
+            Verdict::Proven => "32",
+            Verdict::Counterexample { .. } => "31",
+            Verdict::VerifiedBounded { .. } | Verdict::Unsupported(_) | Verdict::Unknown(_) => "33",
+        };
+        println!(
+            "fn {}: {}",
+            paint(&report.name, "1", color),
+            paint(&describe(report, prove), sgr, color)
+        );
+        if let Verdict::Counterexample { witness, line, .. } = &report.verdict {
+            if let (Some(path), true) = (&report.source, *line > 0) {
+                if let Some(text) = snippet(path, *line, color) {
+                    print!("{text}");
+                }
+            }
             for (name, value) in witness {
                 println!("    {name} = {value}");
             }
@@ -439,7 +534,7 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
         }
     }
     match args.format {
-        Format::Text => print_text(&reports, args.prove),
+        Format::Text => print_text(&reports, args.prove, use_color(args.color)),
         Format::Json => print_json(&reports, args.prove),
     }
     Ok(exit_code(&reports, args.strict))

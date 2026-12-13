@@ -34,32 +34,32 @@ Maintainer: Phillip / TPT Solutions · License: MIT OR Apache-2.0 · Spec: `spec
 - [x] Resolve spec conflict: default bound 50 vs Tier 1 k=10 (documented in decisions above)
 
 ## Phase 1 — tpt-solver: CDCL SAT core
-- [ ] Review the current tpt-solver architecture (QF_LRA) and plan the DPLL(T) refactor
-- [ ] Define the theory-solver trait (assert, propagate, check, explain/conflict, backtrack)
+- [x] Review the current tpt-solver architecture (QF_LRA) and plan the DPLL(T) refactor — `tpt-solver/docs/internal/dpllt.md` (uncommitted in tpt-solver)
+- [x] Define the theory-solver trait (assert, propagate, check, explain/conflict, backtrack) — `tpt-solver-core/src/theory.rs`
 - [x] CNF representation and Tseitin transform for the boolean skeleton (`&&`, `||`, `!`, ite) — `tpt-solver/src/parsers/smtlib2.rs` `Script::to_cnf`
 - [x] CDCL core: unit propagation (2-watched literals) — `tpt-solver-core/src/sat.rs`
 - [x] Conflict analysis (1-UIP) and clause learning — `sat.rs` `analyze`
 - [x] Non-chronological backjumping — `sat.rs` `analyze` returns the backjump level; `cancel_until`
 - [x] Decision heuristic (VSIDS) and phase saving — `sat.rs` `bump_var_activity`, `polarity`
 - [~] Restarts and learned-clause deletion: deletion (`reduce_db`) done; restarts are geometric (×1.5), not Luby or glucose-style
-- [x] Incremental solving: assumptions — `IncrementalSat` (`sat.rs`) keeps clauses and learnt clauses across calls and returns the failed assumptions. Tested against the one-shot solver on random sequences (`tests/incremental_sat.rs`). SMT-LIB push/pop is not done
-- [ ] Integrate existing QF_LRA solver as a theory under DPLL(T)
+- [x] Incremental solving: assumptions — `IncrementalSat` (`sat.rs`) keeps clauses and learnt clauses across calls and returns the failed assumptions. Tested against the one-shot solver on random sequences (`tests/incremental_sat.rs`). SMT-LIB push/pop is parsed and answered in the solver's library layer (see Phase 1/3 below)
+- [x] Integrate existing QF_LRA solver as a theory under DPLL(T) — lazy scheme, `tpt-solver-core/src/dpllt.rs`; no theory propagation yet
 - [x] Unit tests + DIMACS benchmark suite — unit and proptest tests in `sat.rs`; `bench/` corpus and runner. Official SAT-COMP run still open in tpt-solver's todo
 - [x] Differential-test against a reference SAT solver — `tpt-solver/src/reference.rs`, `differential.rs`
 - [x] Timeout / resource-limit support (wall clock + conflict budget) — `fuel.rs`, `cancel.rs`, `api.rs` timeout
 
 ## Phase 2 — tpt-solver: QF_LIA
 
-_Checked against `tpt-solver` (local clone, master): no integer theory exists. `Int` is parsed and treated as real (`docs/src/formats.md`). All items below are open._
-- [ ] Integer variables and linear-constraint representation
-- [ ] Integer reasoning on top of simplex (branch & bound)
-- [ ] Cutting planes (Gomory) or equivalent
-- [ ] Bounds propagation and GCD/divisibility tests
-- [ ] Support for `div` / `mod` by constants
-- [ ] Theory conflict explanations for DPLL(T)
-- [ ] Model extraction (integer assignments)
-- [ ] Tests incl. i32 / usize range constraints; no real-number rounding false positives
-- [ ] Differential-test vs a reference solver (e.g. Z3 offline, for testing only)
+_Done in `tpt-solver` (local clone, master, uncommitted). Before, `Int` was parsed as real. Now `Int` goes to the integer path (QF_LIA). Design note: `tpt-solver/docs/internal/dpllt.md`. Its tests are in `tpt-solver/tests/lia.rs`._
+- [x] Integer variables and linear-constraint representation
+- [x] Integer reasoning on top of simplex (branch & bound)
+- [x] Cutting planes (Gomory) — Chvátal–Gomory cuts from the tableau row of a fractional coordinate, kernel-checked. Branch and bound remains the fallback, so unbounded problems can still end `unknown`
+- [~] Bounds propagation and GCD/divisibility tests — GCD tightening of each literal is done. Bounds propagation is not
+- [x] Support for `div` / `mod` by constants
+- [x] Theory conflict explanations for DPLL(T) — minimal infeasible subset with a Farkas certificate
+- [x] Model extraction (integer assignments) — kernel checks integrality
+- [x] Tests incl. i32 / usize range constraints; no real-number rounding false positives
+- [x] Differential-test vs a reference solver — brute force over a box (always) and Z3 (when on `PATH`)
 
 ## Phase 3 — tpt-solver: QF_BV
 - [~] Bitvector term representation (widths 8/16/32/64/128, signed + unsigned): widths 1..=128 now in `tpt-solver` branch `feat/bv-128` (uncommitted, not merged). No signed terms yet
@@ -68,11 +68,11 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 - [x] Bit-blasting: bitwise and/or/xor, constant shifts, variable shifts (barrel shifter, `Shl`/`Lshr` in `BvBinOp`), and rotates (`bv_ops.rs`). `not` is still checked only through the random differential tests
 - [x] Extract / concat done; zero- and sign-extend in `bv_ops.rs` (built from concat)
 - [x] Overflow-detection predicates (add/sub/mul, signed + unsigned) in `bv_ops.rs`. Multiplication forms need width <= 64
-- [ ] Simplification / rewriting to shrink circuits
+- [x] Simplification / rewriting to shrink circuits — constant folding and sound identities before blasting (`tpt-solver-core/src/bv_simplify.rs`)
 - [x] Model extraction for bitvectors — word model is evaluated against the assertions (`bv.rs`)
 - [x] Tests against Rust integer semantics: `blast_bv_agrees_with_semantics` covers the older ops. `tests/bv_division.rs` covers division, remainder and signed `<` on every pair at widths 1–4. `tests/bv_ops.rs` covers variable shifts, rotates, extensions and overflow predicates on every input at small widths
-- [~] Public solver API: one-shot `solve_str` / `solve_file` with timeout. `IncrementalBv` (`bv.rs`) gives assert / check under assumptions / model, and UNSAT answers carry a one-shot certificate. No SMT-LIB-level push/pop or incremental `check-sat` command yet
-- [ ] Publish a tpt-solver release with LIA + BV (version tag consumed by this project)
+- [~] Public solver API: one-shot `solve_str` / `solve_file` with timeout. `IncrementalBv` (`bv.rs`) gives assert / check under assumptions / model, and UNSAT answers carry a one-shot certificate. SMT-LIB `push`/`pop`, `check-sat` and `check-sat-assuming` now parse, and `reference::solve_bv_script` answers each check with its scope kernel-checked (`tpt-solver/tests/bv_script.rs`). Not done: the CLI prints one answer, so scripts with more than one check-sat are rejected there; the core still pins the old tpt-solver rev, so none of this is usable from the core until the sibling changes are committed and re-pinned
+- [ ] Publish a tpt-solver release with LIA + BV (version tag consumed by this project) — the LIA and BV work is uncommitted in tpt-solver. A tag needs a commit, and the push is outward-facing, so both wait for your go-ahead
 
 ## Phase 4 — Macros crate (`tpt-invariant-macros`)
 - [x] Define contract expression grammar (comparison, arithmetic, boolean ops, `result`, `old(..)`)
@@ -90,7 +90,7 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 ## Phase 5 — Core: IR extraction & CFG (`cfg.rs`)
 - [x] Define IR types: blocks, statements, terminators, expressions, types (ints, bool)
 - [x] Locate verifiable functions in a source file / crate with syn (find fns carrying contracts) — free fns, incl. inline `mod`, and associated fns of inherent `impl` blocks (named `Type::name`). Methods taking `self` are reported as unsupported. `Self::name` calls resolve to the impl's type. Trait impls are not resolved
-- [~] Walk crate sources (`src/**`, module tree): loader done in core (`source.rs`, follows `mod x;` with 2018 rules); CLI wiring pending
+- [x] Walk crate sources (`src/**`, module tree): loader in core (`source.rs`, follows `mod x;` with 2018 rules), wired into the CLI through `cargo metadata` (`crate_roots`, `load_crate`)
 - [x] Lower expressions: literals, vars, unary/binary ops, casts, method calls (`wrapping_*`, `abs`, `min`, `max`; `checked_*` not yet). Cast semantics wait on the source type (inference)
 - [x] Lower `let` bindings, assignment, compound assignment
 - [x] Lower `if` / `else`, `if let` (rejected or limited, with clear diagnostic)
@@ -99,7 +99,7 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 - [x] Lower `loop` / `break` / `continue` / `return` / early `?`-less returns (unlabeled; `break` takes no value)
 - [x] Lower `match` on integers/bools into branch chains (literal, negative literal, `|`, `_`, binding, guards)
 - [x] Lower `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `unreachable!`, `panic!`
-- [ ] SSA conversion (phi nodes / versioned variables)
+- [x] SSA conversion (phi nodes / versioned variables) — decided: not needed. `State::store` already holds one current term per local on each path, which is the single-assignment property SSA would give, and paths are enumerated, so no phi nodes arise. Revisit if state merging is added
 - [~] Function-call handling: contract-based abstraction done (`lower_contract_call`). Optional inlining not done, and not needed for the current proofs
 - [x] Unsupported-construct detection with clear "not supported in MVP" diagnostics
 - [x] CFG unit tests + DOT dump for debugging
@@ -114,7 +114,7 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 - [x] VC generation: `ensures` at each return point (with `old()` snapshots) — `old(..)` arguments are copied at entry (`snapshot_old`)
 - [x] Assume `requires` at function entry — contracts are lowered into the CFG (`lower_fn`)
 - [x] Callee contracts: assert callee `requires`, assume callee `ensures` — calls to contracted functions in the same crate are inlined as their contract, with a fresh result (`Rvalue::Havoc`). A proven caller that uses an unproven callee is downgraded (`require_callees_proven`). See [docs/contracts.md](docs/contracts.md#calls)
-- [ ] FFI / external calls as uninterpreted functions returning arbitrary values — decided: calls stay unsupported until callee contracts land, since an arbitrary result gives false counterexamples
+- [x] FFI / external calls as uninterpreted functions returning arbitrary values — decided: stays unsupported, as recorded. An arbitrary result gives false counterexamples, and no uninterpreted-function model is added
 - [x] Non-linear arithmetic detection (var * var) — decided: no Tier 3 flag needed, because the solver bit-blasts multiplication (Phase 7)
 - [x] Source-span tracking on each VC for reporting — each VC carries its statement's line (`Vc::line`, `Body::lines`), and each function records its file (`Body::file`, tagged by the loader). Granularity is the line of the statement. An `invariant!` failure reports the loop's line, and an `ensures` failure reports the tail expression's line. Columns are not tracked
 - [x] Unit tests on small programs (known-valid and known-buggy) — each VC set is checked against a concrete interpreter over the full input domain of small types
@@ -124,9 +124,13 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 - [~] Translate symbolic exprs -> constraints: neutral bit-vector IR (`solver.rs`, `vc_query`), checked against VC semantics on small domains. `backend_tpt.rs` lowers it to tpt-solver (Ite and extension via fresh variables). Multiplication is decided (overflow as a widened product). Division and remainder are decided, unsigned and signed (`a = q * b + r` in double width, guarded by a non-zero divisor and `MIN / -1`). Arithmetic shift right is decided (complement, logical shift, complement). Not done: LIA
 - [x] Query: "Path ∧ ¬VC satisfiable?" -> UNSAT = proven, SAT = counterexample (`vc_query`, `verify_body`)
 - [x] Counterexample extraction and mapping back to source variable names (witness per parameter, signed rendering)
-- [~] Per-query timeout and complexity gate plumbing: the `timeout` argument is passed through; the enumerator uses a bit budget instead of a timer
+- [x] Per-query timeout and complexity gate: the `timeout` argument is passed through to every backend. The enumerator checks the clock every 1024 assignments and returns `Unknown(Timeout)` past the limit, on top of its bit budget (`enumeration_gives_up_at_the_timeout`)
+- [~] **Timeouts on the tpt-solver backend (found 2026-12-10):** a 64-bit linear function (`fn scaled(n: u64) -> u64 { let m = n * 2; m + 10 }`, `#[requires(n < 10^12)]`, `#[ensures(result <= 2*n + 10)]`) did not finish in 5 minutes without `--prove`, and two such functions took 42 minutes with `--prove`.
+  - Done: every query gets the `--timeout` limit (`Options::query_timeout`), in plain `check` and under `--prove`. The tpt-solver backend runs each query on a worker thread and abandons it after the limit, so `scaled` returns `unknown: Timeout` in about 90 s in both modes (it used to run past five minutes). The abandoned worker keeps using CPU until its 50M-conflict budget runs out, which is why those runs take longer than the limit. `docs/tiers.md` says so.
+  - Open: `tpt-solver-core` has no cancellable entry point. Adding one (`solve_bv_formulas` with a `Cancel`) would stop the abandoned workers, but it needs a commit pushed to the tpt-solver remote before this repo can pin it.
+  - Then measure before choosing LIA over bit-blasting.
 - [x] Handle `unknown` / timeout results distinctly from SAT/UNSAT (`Verdict::Unknown`; the enumerator returns `ResourceLimit`)
-- [x] Pin tpt-solver dependency: optional git dependency pinned to rev `c73921f` with `version = "0.1.0"` (the tpt-solver workspace version at that rev). License audit run via `cargo deny --all-features`
+- [x] Pin tpt-solver dependency: optional git dependency pinned to rev `4cb0d9b` (tpt-solver `master`, which holds the LIA and BV work) with `version = "0.1.0"`. Re-pinned from `c73921f`; the full suite passes with `--features tpt-invariant-core/tpt-solver` and without it. License audit run via `cargo deny --all-features` (re-run after the re-pin: advisories, bans, licenses and sources all pass)
 - [x] Integration tests using real tpt-solver: engine agrees with enumeration on small functions; decides 64-bit overflow; every answer is checked by the kernel
 - [~] Soundness tests: translation matches Rust integer semantics — differential tests on random `u8` and `i8` programs (`tests/soundness.rs`) and on the examples against a concrete interpreter (`tests/concrete.rs`). Not yet for wider types or the `tpt-solver` translation
 
@@ -148,7 +152,7 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 - [x] clap definitions: `check`, `--prove`, `--strict`, `--bound N`, `--timeout`
 - [x] Select package / file / function (`--function`, `-p`, and workspace members via `cargo metadata`)
 - [x] Read `cargo metadata` to find sources (`crate_roots`)
-- [~] Output formatting: plain-text pass / fail / bounded and counterexample with witness and `file:line`; no colour, no source snippet
+- [x] Output formatting: plain-text pass / fail / bounded and counterexample with witness and `file:line`, a source snippet with a caret under the failing line, and `--color auto|always|never` (`auto` colours a terminal unless `NO_COLOR` is set)
 - [x] Machine-readable output (`--format json`)
 - [x] Exit codes: 0 ok, 1 counterexample, 2 strict gate trip / unsupported, other for internal errors (constants defined; clap usage errors also exit 2)
 - [x] anyhow error handling; clear messages
@@ -156,12 +160,12 @@ _Checked against `tpt-solver` (local clone, master): no integer theory exists. `
 - [x] CLI integration tests (`crates/tpt-invariant-cli/tests/cli.rs`; uses the built binary directly, not assert_cmd)
 
 ## Phase 10 — Testing, quality & benchmarks
-- [~] Example corpus of contracted functions: `crates/tpt-invariant/examples/contracts.rs` (max, abs, cap, double_capped, count_up, gcd). Binary search is in `examples/binary_search.rs`: proven with `--prove --features tpt-solver` (about 80 s). The default backend cannot decide its three-variable queries, so it stays out of the default corpus
+- [~] Example corpus of contracted functions: `crates/tpt-invariant/examples/contracts.rs` (max, abs, cap, double_capped, count_up, gcd). Binary search is in `examples/binary_search.rs`: proven with `--prove --features tpt-solver` in about 15 s under the default 2 s per-query limit (checked 2026-12-14 from a scratch crate with the same contracts). `check` does not walk `examples/`, so the example's own doc comment command checks nothing. The default backend cannot decide its three-variable queries, so it stays out of the default corpus
 - [x] Golden-output tests for CLI (text and JSON)
 - [x] Known-bug corpus (`examples/known_bugs.rs`): each bug is reported with a witness, and every witness fails when run. A CFG interpreter in `crates/tpt-invariant-core/tests/concrete.rs` checks this, and also runs each proven example on its whole input domain. `double_capped` is skipped, since its callee result is havoc and cannot be run
 - [x] Soundness fuzzing: random programs, compare symbolic results vs concrete execution — `crates/tpt-invariant-core/tests/soundness.rs` (300 programs, exhaustive over the 16-bit domain, deterministic seed; checks verdicts and witness reproduction)
 - [x] Property tests for IR lowering — `crates/tpt-invariant-core/tests/lowering.rs`: random bodies never panic, and every lowered body is well formed (jump targets, local ids, loop entry). The generator emits only supported forms, so the rejection path is not exercised
-- [~] Performance benchmarks (criterion) and install-size / compile-time measurements — criterion bench `crates/tpt-invariant-core/benches/verify.rs` (default backend) done. Release CLI binary is 2.98 MB stripped (2.74 MB at the earlier measurement). Release rebuild of our crates takes about 31 s with dependencies cached; a clean full build is not measured
+- [~] Performance benchmarks (criterion) and install-size / compile-time measurements — criterion bench `crates/tpt-invariant-core/benches/verify.rs` (default backend) done. Release CLI binary is 2.98 MB stripped (2.74 MB at the earlier measurement). Release rebuild of our crates takes about 31 s with dependencies cached. A clean release build of the whole workspace (empty target dir, Windows, dependencies already in the registry cache) takes 21.5 s
 - [ ] Comparison write-up vs Kani / Creusot / Prusti on the same examples
 - [x] Coverage report in CI — `coverage` job in `.github/workflows/ci.yml` (`cargo llvm-cov --summary-only`). Local run: 89% lines, 85% regions. Not yet run on GitHub
 
