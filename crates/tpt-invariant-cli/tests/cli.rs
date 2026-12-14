@@ -116,7 +116,11 @@ fn the_text_report_for_the_known_bugs_is_stable() {
     assert_eq!(code(&output), 1);
     // Both witnesses for `add_ten` are valid (95 + 10 and 90 + 10 are both at least
     // 100). The solver backend picks a different one than enumeration does.
-    let add_ten_witness = if cfg!(feature = "tpt-solver") { "95" } else { "90" };
+    let add_ten_witness = if cfg!(feature = "tpt-solver") {
+        "95"
+    } else {
+        "90"
+    };
     let golden = r"fn increment: counterexample: arithmetic overflow in `+` on u8 (at src/lib.rs:14)
     12 | #[requires(true)]
     13 | pub fn increment(x: u8) -> u8 {

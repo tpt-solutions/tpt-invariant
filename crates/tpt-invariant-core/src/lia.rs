@@ -135,7 +135,11 @@ impl Encoding {
         let max = ((1i128 << aw) - 1) >> s;
         // A quotient of 0 or 1 is a carry, which needs the same integrality
         // as the carries of `binary` (see `bit`).
-        let q = if max == 1 { self.bit() } else { self.bounded(max) };
+        let q = if max == 1 {
+            self.bit()
+        } else {
+            self.bounded(max)
+        };
         let rem = self.bounded(divisor - 1);
         // a = divisor·q + rem
         self.assert_eq(vec![(a, 1), (q, -divisor), (rem, -1)], 0);
@@ -360,9 +364,7 @@ fn const_value(expr: &BvExpr) -> Option<i128> {
         BvExpr::Const { value, .. } => i128::try_from(*value).ok(),
         // An unsigned extension of a constant is the same constant.
         BvExpr::Extend {
-            arg,
-            signed: false,
-            ..
+            arg, signed: false, ..
         } => const_value(arg),
         _ => None,
     }
@@ -416,11 +418,7 @@ pub fn prove_unsat(query: &Query, fuel: u64) -> bool {
     if answer.result != SolveResult::Unsat {
         return false;
     }
-    let Some(cnf) = clauses
-        .iter()
-        .map(|c| lits(c))
-        .collect::<Option<Vec<_>>>()
-    else {
+    let Some(cnf) = clauses.iter().map(|c| lits(c)).collect::<Option<Vec<_>>>() else {
         return false;
     };
     let Some(steps) = answer
@@ -529,7 +527,10 @@ mod tests {
         let types = infer_types(&body).expect("types infer");
         let set = generate_vcs(&body, &Options::default()).expect("supported");
         for vc in &set.vcs {
-            assert!(!prove_unsat(&vc_query(&types, vc).expect("translates"), FUEL));
+            assert!(!prove_unsat(
+                &vc_query(&types, vc).expect("translates"),
+                FUEL
+            ));
         }
     }
 }
