@@ -99,6 +99,8 @@ struct CheckArgs {
 enum Format {
     Text,
     Json,
+    /// SARIF 2.1.0, for GitHub code scanning and other SARIF consumers.
+    Sarif,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,6 +523,134 @@ fn print_json(reports: &[FnReport], prove: bool) {
     println!("[{}]", items.join(","));
 }
 
+/// The SARIF rule and level for a verdict. `None` for a proof, which is not a
+/// finding.
+fn sarif_rule(verdict: &Verdict) -> Option<(&'static str, &'static str)> {
+    match verdict {
+        Verdict::Proven => None,
+        Verdict::Counterexample { .. } => Some(("counterexample", "error")),
+        Verdict::Unknown(_) => Some(("unknown", "warning")),
+        Verdict::Unsupported(_) => Some(("unsupported", "note")),
+        Verdict::VerifiedBounded { .. } => Some(("bounded", "note")),
+    }
+}
+
+/// A file as a SARIF URI: relative to the directory the command runs in, with
+/// forward slashes. Run from the repository root, the URI matches the file in
+/// the repository, which is what code scanning needs.
+fn sarif_uri(path: &Path) -> String {
+    let base = std::env::current_dir()
+        .ok()
+        .and_then(|dir| std::fs::canonicalize(dir).ok());
+    let target = std::fs::canonicalize(path).ok();
+    let relative = match (target, base) {
+        (Some(target), Some(base)) => target
+            .strip_prefix(&base)
+            .map(Path::to_path_buf)
+            .unwrap_or(target),
+        (Some(target), None) => target,
+        (None, _) => path.to_path_buf(),
+    };
+    let text = relative.display().to_string();
+    // Windows canonical paths carry a `\\?\` prefix that is not part of the file.
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.replace('\\', "/")
+}
+
+/// One SARIF result for a finding. The message carries the verdict and, for a
+/// counterexample, its witness. The location is the function's file, with the
+/// failing line when it is known.
+fn sarif_result(report: &FnReport, prove: bool) -> Option<serde_json::Value> {
+    let (rule, level) = sarif_rule(&report.verdict)?;
+    let mut message = format!("fn {}: {}", report.name, describe(report, prove));
+    if let Verdict::Counterexample { witness, .. } = &report.verdict {
+        if !witness.is_empty() {
+            let pairs: Vec<String> = witness
+                .iter()
+                .map(|(name, value)| format!("{name} = {value}"))
+                .collect();
+            message.push_str(" (witness: ");
+            message.push_str(&pairs.join(", "));
+            message.push(')');
+        }
+    }
+    let mut result = serde_json::json!({
+        "ruleId": rule,
+        "level": level,
+        "message": { "text": message },
+        "properties": { "function": report.name },
+    });
+    if let Some(source) = &report.source {
+        let mut physical = serde_json::json!({
+            "artifactLocation": { "uri": sarif_uri(source) },
+        });
+        if let Some((_, line)) = location(report) {
+            physical["region"] = serde_json::json!({ "startLine": line });
+        }
+        result["locations"] = serde_json::json!([{ "physicalLocation": physical }]);
+    }
+    Some(result)
+}
+
+/// Prints the reports as a SARIF 2.1.0 log with one run. Proven functions are
+/// not findings, so they do not appear as results.
+fn print_sarif(reports: &[FnReport], prove: bool) {
+    let rules: Vec<serde_json::Value> = [
+        (
+            "counterexample",
+            "error",
+            "A contract or overflow check fails for some input.",
+        ),
+        (
+            "unknown",
+            "warning",
+            "The solver could not decide the query within its limits.",
+        ),
+        (
+            "unsupported",
+            "note",
+            "The function uses a construct outside the verifier's subset.",
+        ),
+        (
+            "bounded",
+            "note",
+            "No counterexample up to the bound, but the result is not a proof.",
+        ),
+    ]
+    .iter()
+    .map(|(id, level, text)| {
+        serde_json::json!({
+            "id": id,
+            "shortDescription": { "text": text },
+            "defaultConfiguration": { "level": level },
+        })
+    })
+    .collect();
+    let results: Vec<serde_json::Value> = reports
+        .iter()
+        .filter_map(|report| sarif_result(report, prove))
+        .collect();
+    let log = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "tpt-invariant",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/tpt-solutions/tpt-invariant",
+                    "rules": rules,
+                }
+            },
+            "results": results,
+        }],
+    });
+    match serde_json::to_string_pretty(&log) {
+        Ok(text) => println!("{text}"),
+        Err(err) => eprintln!("error: writing the SARIF report: {err}"),
+    }
+}
+
 fn run_check(args: &CheckArgs) -> Result<u8> {
     let roots = crate_roots(args.package.as_deref())?;
     let multiple = roots.len() > 1;
@@ -536,6 +666,7 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
     match args.format {
         Format::Text => print_text(&reports, args.prove, use_color(args.color)),
         Format::Json => print_json(&reports, args.prove),
+        Format::Sarif => print_sarif(&reports, args.prove),
     }
     Ok(exit_code(&reports, args.strict))
 }

@@ -225,6 +225,39 @@ fn json_reports_each_status_and_the_witness() {
 }
 
 #[test]
+fn sarif_lists_each_finding_with_its_witness_and_location() {
+    let dir = fixture("sarif", KNOWN_BUGS);
+    let output = check(&dir, &["--format", "sarif"]);
+    assert_eq!(code(&output), 1);
+    let log: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("valid JSON");
+    assert_eq!(log["version"], "2.1.0");
+    assert_eq!(log["runs"][0]["tool"]["driver"]["name"], "tpt-invariant");
+    let results = log["runs"][0]["results"].as_array().expect("results");
+    assert_eq!(results.len(), 4, "{log}");
+    let first = &results[0];
+    assert_eq!(first["ruleId"], "counterexample");
+    assert_eq!(first["level"], "error");
+    assert_eq!(first["properties"]["function"], "increment");
+    let message = first["message"]["text"].as_str().unwrap_or_default();
+    assert!(message.contains("(witness: x = 255)"), "{message}");
+    let physical = &first["locations"][0]["physicalLocation"];
+    assert_eq!(physical["artifactLocation"]["uri"], "src/lib.rs");
+    assert_eq!(physical["region"]["startLine"], 14);
+}
+
+#[test]
+fn sarif_has_no_results_for_a_verified_crate() {
+    let dir = fixture(
+        "sarif_verified",
+        "#[ensures(result >= a && result >= b)] fn max(a: u8, b: u8) -> u8 { if a > b { a } else { b } }",
+    );
+    let output = check(&dir, &["--format", "sarif"]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    let log: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("valid JSON");
+    assert_eq!(log["runs"][0]["results"], serde_json::json!([]));
+}
+
+#[test]
 fn an_unknown_package_is_an_internal_error() {
     let dir = fixture("package_select", CONTRACTS);
     let output = check(&dir, &["-p", "no-such-package"]);

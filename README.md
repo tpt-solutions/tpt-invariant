@@ -100,6 +100,7 @@ cargo invariant check --function max     # one function only
 cargo invariant check -p my-crate        # one package of a workspace
 cargo invariant check --timeout 10       # seconds allowed for each solver query (default 2)
 cargo invariant check --format json      # machine-readable output
+cargo invariant check --format sarif     # SARIF 2.1.0 for GitHub code scanning
 cargo invariant check --color never      # plain text (auto colours a terminal unless NO_COLOR is set)
 ```
 
@@ -149,6 +150,24 @@ the ref you pin:
 ```
 
 A counterexample or a strict-mode failure fails the step, using the exit codes above.
+
+To show findings in GitHub code scanning, write the SARIF report to a file and
+upload it. The upload step runs even when the check fails:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: tpt-solutions/tpt-invariant@master
+  with:
+    sarif-file: ${{ github.workspace }}/invariant.sarif
+- uses: github/codeql-action/upload-sarif@v3
+  if: always() && hashFiles('invariant.sarif') != ''
+  with:
+    sarif_file: invariant.sarif
+```
+
+SARIF file paths are relative to the directory the check runs in. Leave
+`working-directory` at the repository root, or the annotations will not match
+the files in the repository.
 
 ## What is and is not verified
 
