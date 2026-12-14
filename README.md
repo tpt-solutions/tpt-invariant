@@ -161,8 +161,9 @@ A counterexample or a strict-mode failure fails the step, using the exit codes a
 `--proof-summary <PATH>` writes a JSON record of the run for a review or an
 audit: the tool version, the backend (`enumerate` or `tpt-solver`), the bound and
 timeout, and for each function its status, its VC count and the callees it
-assumes. It records no absolute paths or timestamps, so two runs of the same code
-give the same summary.
+assumes. It records no absolute paths or timestamps. Two runs of the same code
+with the same options give the same summary, except where a query hits
+the timeout.
 
 ### Suggested bounds
 
