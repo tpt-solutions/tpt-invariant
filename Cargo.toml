@@ -15,10 +15,8 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 authors = ["TPT Solutions"]
 repository = "https://github.com/tpt-solutions/tpt-invariant"
-homepage = "https://github.com/tpt-solutions/tpt-invariant"
 
 [workspace.dependencies]
-tpt-invariant = { path = "crates/tpt-invariant", version = "0.1.0" }
 tpt-invariant-macros = { path = "crates/tpt-invariant-macros", version = "0.1.0" }
 tpt-invariant-core = { path = "crates/tpt-invariant-core", version = "0.1.0" }
 syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "clone-impls", "proc-macro"] }

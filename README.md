@@ -93,10 +93,13 @@ tpt-invariant = "0.1"   # once published; until then, use a path or git dependen
 ```text
 cargo invariant check                    # bounded, up to 50
 cargo invariant check --bound 100        # custom bound
-cargo invariant check --prove            # bounded k=10 first (see Status: no unbounded tier yet)
+cargo invariant check --prove            # bounded at k=10, then k-induction for loops with invariants
 cargo invariant check --prove --strict   # fail (exit 2) if the unbounded gate trips
 cargo invariant check --function max     # one function only
+cargo invariant check -p my-crate        # one package of a workspace
+cargo invariant check --timeout 10       # seconds allowed for each solver query (default 2)
 cargo invariant check --format json      # machine-readable output
+cargo invariant check --color never      # plain text (auto colours a terminal unless NO_COLOR is set)
 ```
 
 `check` reads `src/lib.rs` (or `src/main.rs`), lowers each function with a
