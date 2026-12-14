@@ -14,6 +14,8 @@
 #[cfg(feature = "tpt-solver")]
 pub mod backend_tpt;
 pub mod cfg;
+#[cfg(feature = "tpt-solver")]
+pub mod lia;
 pub mod lower;
 pub mod solver;
 pub mod source;

@@ -45,6 +45,17 @@ impl Solver for TptSolver {
     /// worker thread and the answer is abandoned once the timeout passes. See
     /// [`solve_with_timeout`] for the cost of that.
     fn check(&mut self, query: &Query, timeout: Option<Duration>) -> Outcome<Assignment> {
+        // The linear encoding can prove UNSAT, and it is tried first. Its other
+        // answers are not used: a SAT answer may be fractional, and a timeout
+        // or an unsupported query goes on to bit-blasting.
+        let fuel = self.fuel;
+        let linear = query.clone();
+        if let Limited::Done(true) =
+            run_limited(timeout, move || crate::lia::prove_unsat(&linear, fuel))
+        {
+            return Outcome::Unsat;
+        }
+
         let original: Vec<u32> = query.vars().keys().copied().collect();
         let first_fresh = original.iter().max().map_or(0, |m| m + 1);
         let mut lowering = Lowering {
