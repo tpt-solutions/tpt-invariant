@@ -197,5 +197,5 @@ _Done in `tpt-solver` (local clone, master, uncommitted). Before, `Int` was pars
 - [ ] Floating-point reasoning
 - [ ] Interpolation / IC3 / PDR for stronger unbounded proofs
 - [ ] IDE integration (rust-analyzer diagnostics, VS Code extension)
-- [ ] CI GitHub Action for `cargo invariant`
+- [x] CI GitHub Action for `cargo invariant` (`action.yml` at the repo root, installs the CLI from the action's own checkout; README section "Running in CI". Not yet exercised on a GitHub runner)
 - [ ] Contract-aware `cargo test` runtime checks (optional)

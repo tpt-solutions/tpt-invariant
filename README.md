@@ -19,6 +19,7 @@ arithmetic, bounds, state transitions and user-defined contracts.
 - [Contracts](#contracts)
 - [Installation](#installation)
 - [Running verification](#running-verification)
+- [Running in CI](#running-in-ci)
 - [What is and is not verified](#what-is-and-is-not-verified)
 - [Status](#status)
 - [Workspace layout](#workspace-layout)
@@ -131,6 +132,23 @@ backend for larger queries. It is built from this repository, not from crates.io
 ```sh
 cargo install --path crates/tpt-invariant-cli --features tpt-solver
 ```
+
+## Running in CI
+
+This repository is also a composite GitHub Action. It builds `cargo-invariant`
+from the same checkout as the action ref, so the verifier version always matches
+the ref you pin:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: tpt-solutions/tpt-invariant@master   # pin a tag or commit once one exists
+  with:
+    args: --prove --strict                   # default: --prove
+    features: ""                             # or tpt-solver for the solver backend
+    working-directory: .                     # the package or workspace to check
+```
+
+A counterexample or a strict-mode failure fails the step, using the exit codes above.
 
 ## What is and is not verified
 

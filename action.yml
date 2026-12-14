@@ -1,0 +1,43 @@
+name: tpt-invariant check
+description: >-
+  Verify the contracts in a Rust package with `cargo invariant check`. The CLI
+  is built from the same checkout as this action, so the verifier version
+  always matches the action ref.
+
+inputs:
+  args:
+    description: Arguments for `cargo invariant check`, for example `--prove --strict`.
+    required: false
+    default: --prove
+  features:
+    description: >-
+      Cargo features for the CLI build, for example `tpt-solver` to use the
+      solver backend. Leave empty for the default enumeration backend.
+    required: false
+    default: ""
+  working-directory:
+    description: Directory of the package or workspace to check.
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - name: Install cargo-invariant from this action's checkout
+      shell: bash
+      run: |
+        features_arg=""
+        if [ -n "${FEATURES}" ]; then
+          features_arg="--features ${FEATURES}"
+        fi
+        cargo install --locked --path "${ACTION_PATH}/crates/tpt-invariant-cli" ${features_arg}
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        FEATURES: ${{ inputs.features }}
+
+    - name: Check contracts
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: cargo invariant check ${ARGS}
+      env:
+        ARGS: ${{ inputs.args }}
