@@ -106,6 +106,7 @@ cargo invariant check -p my-crate --reproducers src/invariant_reproducers.rs
 cargo invariant check --color never      # plain text (auto colours a terminal unless NO_COLOR is set)
 cargo invariant watch --prove            # check now, then again on each change to a source file
 cargo invariant check --suggest          # a requires bound that would prove each counterexample
+cargo invariant check --proof-summary proof.json   # what was run, and each function's result
 ```
 
 `check` reads `src/lib.rs` (or `src/main.rs`), lowers each function with a
@@ -154,6 +155,14 @@ the ref you pin:
 ```
 
 A counterexample or a strict-mode failure fails the step, using the exit codes above.
+
+### Proof summary
+
+`--proof-summary <PATH>` writes a JSON record of the run for a review or an
+audit: the tool version, the backend (`enumerate` or `tpt-solver`), the bound and
+timeout, and for each function its status, its VC count and the callees it
+assumes. It records no absolute paths or timestamps, so two runs of the same code
+give the same summary.
 
 ### Suggested bounds
 

@@ -19,7 +19,7 @@ use tpt_invariant_core::cfg::IntTy;
 use tpt_invariant_core::lower::{Contracts, Verifiable, lower_verifiable, verifiable_fns};
 use tpt_invariant_core::solver::Enumerate;
 use tpt_invariant_core::source::load_crate;
-use tpt_invariant_core::symbolic::Options;
+use tpt_invariant_core::symbolic::{Options, generate_vcs};
 use tpt_invariant_core::verify::{Verdict, verify_body, verify_unbounded};
 
 /// Exit code: verified, no counterexample.
@@ -87,6 +87,11 @@ struct CheckArgs {
     /// extra verification runs.
     #[arg(long)]
     suggest: bool,
+
+    /// Write a JSON summary of the run to this file: the backend, the options,
+    /// and for each function its verdict, VC count and assumed callees.
+    #[arg(long, value_name = "PATH")]
+    proof_summary: Option<PathBuf>,
 
     /// Wall-clock limit for each solver query, in seconds. A query past it is
     /// reported as unknown. Under `--prove` it also gates the inductive step.
@@ -179,6 +184,57 @@ fn decide(body: &tpt_invariant_core::cfg::Body, opts: &Options, gate: Option<Dur
     run_tiers(body, &mut solver, opts, gate)
 }
 
+/// The backend that `decide` uses, for the proof summary.
+#[cfg(feature = "tpt-solver")]
+const BACKEND: &str = "tpt-solver";
+/// The backend that `decide` uses, for the proof summary.
+#[cfg(not(feature = "tpt-solver"))]
+const BACKEND: &str = "enumerate";
+
+/// The status name of a verdict, as the JSON report uses it.
+fn status_name(verdict: &Verdict) -> &'static str {
+    match verdict {
+        Verdict::Proven => "proven",
+        Verdict::VerifiedBounded { .. } => "bounded",
+        Verdict::Counterexample { .. } => "counterexample",
+        Verdict::Unsupported(_) => "unsupported",
+        Verdict::Unknown(_) => "unknown",
+    }
+}
+
+/// The JSON proof summary of a run. It records what was run, not the code, so
+/// it contains no absolute paths or timestamps.
+fn proof_summary(reports: &[FnReport], args: &CheckArgs) -> serde_json::Value {
+    let proven = reports
+        .iter()
+        .filter(|r| matches!(r.verdict, Verdict::Proven))
+        .count();
+    let functions: Vec<serde_json::Value> = reports
+        .iter()
+        .map(|report| {
+            serde_json::json!({
+                "name": report.name,
+                "file": report.file,
+                "status": status_name(&report.verdict),
+                "vcs": report.vc_count,
+                "assumes": report.callees,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "tool": { "name": "tpt-invariant", "version": env!("CARGO_PKG_VERSION") },
+        "backend": BACKEND,
+        "options": {
+            "bound": check_options(args).bound,
+            "prove": args.prove,
+            "strict": args.strict,
+            "timeout_secs": args.timeout,
+        },
+        "summary": { "proven": proven, "other": reports.len() - proven },
+        "functions": functions,
+    })
+}
+
 /// Runs the bounded tier, and the inductive-step gate when `gate` is set.
 fn run_tiers<S>(
     body: &tpt_invariant_core::cfg::Body,
@@ -262,6 +318,8 @@ struct FnReport {
     /// A `requires` attribute that makes the function proven, when `--suggest`
     /// finds one.
     suggestion: Option<String>,
+    /// The number of VCs the function generated, when it lowered.
+    vc_count: Option<usize>,
 }
 
 /// A file path for the report: relative to `base` when possible, with forward
@@ -318,16 +376,18 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
     // caller's verdict depends on its callees.
     let mut reports = Vec::new();
     for func in &contracted {
-        let (verdict, callees, file, source) = match lower_verifiable(func, &contracts) {
+        let (verdict, callees, file, source, vc_count) = match lower_verifiable(func, &contracts) {
             Ok(body) => {
+                let vc_count = generate_vcs(&body, &opts).ok().map(|set| set.vcs.len());
                 let verdict = decide(&body, &opts, gate);
                 let file = body.file.as_deref().map(|f| display_path(f, base));
                 let source = body.file.as_deref().map(PathBuf::from);
-                (verdict, body.assumed_callees, file, source)
+                (verdict, body.assumed_callees, file, source, vc_count)
             }
             Err(err) => (
                 Verdict::Unsupported(err.to_string()),
                 Vec::new(),
+                None,
                 None,
                 None,
             ),
@@ -344,6 +404,7 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
             source,
             params: reproducible_params(func, &root_fns),
             suggestion,
+            vc_count,
         });
     }
     require_callees_proven(&mut reports);
@@ -957,6 +1018,11 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
         std::fs::write(path, reproducer_source(&reports))
             .with_context(|| format!("writing {}", path.display()))?;
         eprintln!("wrote reproducers to {}", path.display());
+    }
+    if let Some(path) = &args.proof_summary {
+        let text = serde_json::to_string_pretty(&proof_summary(&reports, args))?;
+        std::fs::write(path, text + "\n").with_context(|| format!("writing {}", path.display()))?;
+        eprintln!("wrote proof summary to {}", path.display());
     }
     Ok(exit_code(&reports, args.strict))
 }

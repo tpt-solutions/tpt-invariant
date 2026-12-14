@@ -302,6 +302,31 @@ fn suggest_names_a_bound_that_proves_the_function() {
 }
 
 #[test]
+fn proof_summary_records_the_run_and_each_function() {
+    let dir = fixture(
+        "summary",
+        "#[ensures(result >= a && result >= b)] fn max(a: u8, b: u8) -> u8 { if a > b { a } else { b } }",
+    );
+    let output = check(&dir, &["--proof-summary", "summary.json"]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    let text = std::fs::read_to_string(dir.join("summary.json")).expect("the summary is written");
+    let summary: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let backend = if cfg!(feature = "tpt-solver") {
+        "tpt-solver"
+    } else {
+        "enumerate"
+    };
+    assert_eq!(summary["backend"], backend);
+    assert_eq!(summary["options"]["bound"], 50);
+    assert_eq!(summary["summary"]["proven"], 1);
+    assert_eq!(summary["functions"][0]["name"], "max");
+    assert_eq!(summary["functions"][0]["status"], "proven");
+    assert!(summary["functions"][0]["vcs"].is_number(), "{text}");
+    // The summary records the run, not the machine: no absolute paths.
+    assert!(!text.contains(&dir.display().to_string()), "{text}");
+}
+
+#[test]
 fn an_unknown_package_is_an_internal_error() {
     let dir = fixture("package_select", CONTRACTS);
     let output = check(&dir, &["-p", "no-such-package"]);

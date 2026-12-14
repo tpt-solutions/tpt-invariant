@@ -23,6 +23,8 @@ versions may contain breaking changes.
 - `cargo invariant watch`: runs `check` now, then again each time a `.rs` file
   under the crate's source directories changes. Takes the same options as `check`.
   Polls the files every half second, so it needs no extra dependency.
+- `--proof-summary <PATH>`: a JSON record of the run (tool version, backend,
+  options, and each function's status, VC count and assumed callees).
 - `--suggest`: for each counterexample, the largest upper bound on one integer
   parameter that makes the function proven, as a `#[requires(...)]` attribute.
   Each suggestion is verified before it is printed.
