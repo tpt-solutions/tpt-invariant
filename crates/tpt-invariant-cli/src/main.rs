@@ -6,11 +6,12 @@
 //! - `2`: strict-mode gate tripped, or the code is unsupported
 //! - `3`: internal error (including "engine not implemented yet")
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -56,6 +57,9 @@ struct Cli {
 enum Command {
     /// Verify the contracts in the selected crate.
     Check(CheckArgs),
+    /// Run `check` now, then again each time a source file of the crate changes.
+    /// Takes the same options as `check`. Stop it with Ctrl-C.
+    Watch(CheckArgs),
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
@@ -846,10 +850,92 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
     Ok(exit_code(&reports, args.strict))
 }
 
+/// How often `watch` looks at the source files for changes.
+const WATCH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Runs `check` now and after each change to a `.rs` file under the crate's
+/// source directories. Errors are printed and the watch goes on, so a
+/// syntax error in the middle of an edit does not end it.
+fn run_watch(args: &CheckArgs) -> Result<()> {
+    let roots = crate_roots(args.package.as_deref())?;
+    let dirs: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|(_, root)| root.parent().map(Path::to_path_buf))
+        .collect();
+    println!(
+        "watching {} for changes; press Ctrl-C to stop",
+        dirs.iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let excluded = args.reproducers.as_deref();
+    let mut seen = source_times(&dirs, excluded);
+    loop {
+        println!("--- checking ---");
+        match run_check(args) {
+            Ok(code) => println!("--- exit {code} ---"),
+            Err(err) => eprintln!("error: {err:#}"),
+        }
+        loop {
+            std::thread::sleep(WATCH_INTERVAL);
+            let now = source_times(&dirs, excluded);
+            if now != seen {
+                seen = now;
+                break;
+            }
+        }
+    }
+}
+
+/// The modification time of each `.rs` file under `dirs`. The file that
+/// `--reproducers` writes is left out, since writing it would trigger a check.
+fn source_times(dirs: &[PathBuf], excluded: Option<&Path>) -> BTreeMap<PathBuf, SystemTime> {
+    let excluded = excluded.map(|path| {
+        let dir = path
+            .parent()
+            .and_then(|dir| std::fs::canonicalize(dir).ok());
+        (dir, path.file_name().map(std::ffi::OsStr::to_owned))
+    });
+    let mut out = BTreeMap::new();
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            if let Some((excluded_dir, excluded_name)) = &excluded {
+                let same_dir = excluded_dir.as_ref().is_some_and(|excluded_dir| {
+                    path.parent()
+                        .and_then(|dir| std::fs::canonicalize(dir).ok())
+                        .as_ref()
+                        == Some(excluded_dir)
+                });
+                if same_dir && path.file_name().map(std::ffi::OsStr::to_owned) == *excluded_name {
+                    continue;
+                }
+            }
+            if let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) {
+                out.insert(path, modified);
+            }
+        }
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse_from(normalize_args(std::env::args_os()));
     let result = match &cli.command {
         Command::Check(args) => run_check(args),
+        Command::Watch(args) => run_watch(args).map(|()| 0),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -881,7 +967,9 @@ mod tests {
     #[test]
     fn defaults_match_spec() {
         let cli = Cli::parse_from(["cargo-invariant", "check"]);
-        let Command::Check(args) = cli.command;
+        let Command::Check(args) = cli.command else {
+            panic!("`check` parses as the check command");
+        };
         assert_eq!(args.bound, 50);
         assert_eq!(args.timeout, 2);
         assert!(!args.prove && !args.strict);
@@ -898,5 +986,33 @@ mod tests {
     fn bound_must_be_positive() {
         assert!(Cli::try_parse_from(["cargo-invariant", "check", "--bound", "0"]).is_err());
         assert!(Cli::try_parse_from(["cargo-invariant", "check", "--bound", "100"]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn watch_sees_rust_sources_but_not_the_reproducer_file() {
+        let dir = std::env::temp_dir().join(format!("tpt-watch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).expect("temp directory");
+        for name in ["a.rs", "sub/b.rs", "notes.txt", "invariant_reproducers.rs"] {
+            std::fs::write(dir.join(name), "").expect("temp file");
+        }
+        let excluded = dir.join("invariant_reproducers.rs");
+        let times = source_times(std::slice::from_ref(&dir), Some(&excluded));
+        let mut names: Vec<String> = times
+            .keys()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, vec!["a.rs".to_owned(), "b.rs".to_owned()]);
     }
 }

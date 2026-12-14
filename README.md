@@ -104,6 +104,7 @@ cargo invariant check --format sarif     # SARIF 2.1.0 for GitHub code scanning
 cargo invariant check -p my-crate --reproducers src/invariant_reproducers.rs
                                          # a test per counterexample; see below
 cargo invariant check --color never      # plain text (auto colours a terminal unless NO_COLOR is set)
+cargo invariant watch --prove            # check now, then again on each change to a source file
 ```
 
 `check` reads `src/lib.rs` (or `src/main.rs`), lowers each function with a

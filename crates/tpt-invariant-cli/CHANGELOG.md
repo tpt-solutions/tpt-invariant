@@ -20,6 +20,9 @@ versions may contain breaking changes.
   default backend is exhaustive enumeration.
 - `--format sarif`: SARIF 2.1.0 output for GitHub code scanning. Findings carry
   their rule, level, witness and, for counterexamples, the failing line.
+- `cargo invariant watch`: runs `check` now, then again each time a `.rs` file
+  under the crate's source directories changes. Takes the same options as `check`.
+  Polls the files every half second, so it needs no extra dependency.
 - `--reproducers <PATH>`: writes a test module with one test per counterexample
   (for a crate-root function with integer or `bool` parameters). Each test fails
   while the counterexample stands.
