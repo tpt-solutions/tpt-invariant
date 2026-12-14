@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use tpt_invariant_core::cfg::IntTy;
 use tpt_invariant_core::lower::{Contracts, Verifiable, lower_verifiable, verifiable_fns};
 use tpt_invariant_core::solver::Enumerate;
 use tpt_invariant_core::source::load_crate;
@@ -80,6 +81,12 @@ struct CheckArgs {
     /// file. Needs one package (`-p`).
     #[arg(long, value_name = "PATH")]
     reproducers: Option<PathBuf>,
+
+    /// For each counterexample, find an upper bound on one parameter that makes
+    /// the function proven, and suggest it as a `requires` attribute. Costs
+    /// extra verification runs.
+    #[arg(long)]
+    suggest: bool,
 
     /// Wall-clock limit for each solver query, in seconds. A query past it is
     /// reported as unknown. Under `--prove` it also gates the inductive step.
@@ -252,6 +259,9 @@ struct FnReport {
     /// The `(name, type)` of each parameter, when a reproducer test can call the
     /// function. `None` otherwise (see `reproducible_params`).
     params: Option<Vec<(String, String)>>,
+    /// A `requires` attribute that makes the function proven, when `--suggest`
+    /// finds one.
+    suggestion: Option<String>,
 }
 
 /// A file path for the report: relative to `base` when possible, with forward
@@ -322,6 +332,10 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
                 None,
             ),
         };
+        let suggestion = match (&verdict, args.suggest) {
+            (Verdict::Counterexample { .. }, true) => suggest_requires(func, &contracts, &opts),
+            _ => None,
+        };
         reports.push(FnReport {
             name: func.name.clone(),
             verdict,
@@ -329,6 +343,7 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
             file,
             source,
             params: reproducible_params(func, &root_fns),
+            suggestion,
         });
     }
     require_callees_proven(&mut reports);
@@ -347,6 +362,12 @@ fn reproducible_params(func: &Verifiable, root_fns: &[String]) -> Option<Vec<(St
     if func.self_type.is_some() || !root_fns.contains(&func.name) {
         return None;
     }
+    plain_params(func)
+}
+
+/// The `(name, type)` of each parameter when every parameter is a plain integer
+/// or `bool`, which is what a witness can give a value to.
+fn plain_params(func: &Verifiable) -> Option<Vec<(String, String)>> {
     func.item
         .sig
         .inputs
@@ -370,6 +391,84 @@ fn reproducible_params(func: &Verifiable, root_fns: &[String]) -> Option<Vec<(St
             plain.then(|| (pat.ident.to_string(), ty))
         })
         .collect()
+}
+
+/// Whether `func` is proven with an extra `requires(param < bound)`. A proof
+/// that relies on an unproven callee does not count, since the bound alone then
+/// does not establish the result.
+fn proves_with_bound(
+    func: &Verifiable,
+    contracts: &Contracts,
+    opts: &Options,
+    param: &str,
+    bound: i128,
+) -> bool {
+    use syn::parse::Parser;
+    let Ok(attrs) =
+        syn::Attribute::parse_outer.parse_str(&format!("#[requires({param} < {bound})]"))
+    else {
+        return false;
+    };
+    let mut item = func.item.clone();
+    item.attrs.splice(0..0, attrs);
+    let variant = Verifiable {
+        name: func.name.clone(),
+        item,
+        self_type: func.self_type.clone(),
+    };
+    match lower_verifiable(&variant, contracts) {
+        Ok(body) => {
+            body.assumed_callees.is_empty() && matches!(decide(&body, opts, None), Verdict::Proven)
+        }
+        Err(_) => false,
+    }
+}
+
+/// A `requires` attribute that makes `func` proven, when one upper bound on a
+/// single integer parameter is enough. For each parameter, the largest bound
+/// that still proves the function is found by bisection, since proofs under a
+/// larger bound imply proofs under a smaller one. The parameter with the largest
+/// such bound is suggested. Parameters wider than 32 bits are skipped to keep
+/// the number of checks small.
+fn suggest_requires(func: &Verifiable, contracts: &Contracts, opts: &Options) -> Option<String> {
+    const MAX_BITS: u32 = 32;
+    let params = plain_params(func)?;
+    let mut best: Option<(String, i128)> = None;
+    for (name, ty) in &params {
+        let Some(int) = IntTy::from_name(ty) else {
+            continue;
+        };
+        if int.bits() > MAX_BITS {
+            continue;
+        }
+        let bits = int.bits();
+        let (min, max) = if ty.starts_with('i') {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        } else {
+            (0, (1i128 << bits) - 1)
+        };
+        // `param < min + 1` admits only the minimum, which is the weakest bound
+        // that can prove anything. If even that fails, this parameter is no use.
+        let proven = |bound: i128| proves_with_bound(func, contracts, opts, name, bound);
+        if !proven(min + 1) {
+            continue;
+        }
+        // Invariant: `lo` is proven, and `hi` (one past the maximum, which the
+        // counterexample rules out) is not.
+        let (mut lo, mut hi) = (min + 1, max + 1);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if proven(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if best.as_ref().is_none_or(|(_, bound)| lo > *bound) {
+            best = Some((name.clone(), lo));
+        }
+    }
+    best.map(|(name, bound)| format!("#[requires({name} < {bound})]"))
 }
 
 /// What a reproducer test checks for one counterexample.
@@ -617,6 +716,9 @@ fn print_text(reports: &[FnReport], prove: bool, color: bool) {
             for (name, value) in witness {
                 println!("    {name} = {value}");
             }
+            if let Some(suggestion) = &report.suggestion {
+                println!("    suggestion: add {suggestion} to prove it");
+            }
         }
     }
     let proven = reports
@@ -683,8 +785,12 @@ fn print_json(reports: &[FnReport], prove: bool) {
                 }
                 None => String::new(),
             };
+            let suggestion = match &report.suggestion {
+                Some(text) => format!(",\"suggestion\":{}", json_string(text)),
+                None => String::new(),
+            };
             format!(
-                "{{\"name\":{},\"status\":{},\"detail\":{}{witness}{location}}}",
+                "{{\"name\":{},\"status\":{},\"detail\":{}{witness}{location}{suggestion}}}",
                 json_string(&report.name),
                 json_string(status),
                 json_string(&describe(report, prove)),
@@ -744,6 +850,11 @@ fn sarif_result(report: &FnReport, prove: bool) -> Option<serde_json::Value> {
             message.push_str(&pairs.join(", "));
             message.push(')');
         }
+    }
+    if let Some(suggestion) = &report.suggestion {
+        message.push_str(" (suggestion: ");
+        message.push_str(suggestion);
+        message.push(')');
     }
     let mut result = serde_json::json!({
         "ruleId": rule,

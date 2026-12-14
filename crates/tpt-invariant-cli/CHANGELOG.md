@@ -23,6 +23,9 @@ versions may contain breaking changes.
 - `cargo invariant watch`: runs `check` now, then again each time a `.rs` file
   under the crate's source directories changes. Takes the same options as `check`.
   Polls the files every half second, so it needs no extra dependency.
+- `--suggest`: for each counterexample, the largest upper bound on one integer
+  parameter that makes the function proven, as a `#[requires(...)]` attribute.
+  Each suggestion is verified before it is printed.
 - `--reproducers <PATH>`: writes a test module with one test per counterexample
   (for a crate-root function with integer or `bool` parameters). Each test fails
   while the counterexample stands.

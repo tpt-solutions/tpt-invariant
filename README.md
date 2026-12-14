@@ -105,6 +105,7 @@ cargo invariant check -p my-crate --reproducers src/invariant_reproducers.rs
                                          # a test per counterexample; see below
 cargo invariant check --color never      # plain text (auto colours a terminal unless NO_COLOR is set)
 cargo invariant watch --prove            # check now, then again on each change to a source file
+cargo invariant check --suggest          # a requires bound that would prove each counterexample
 ```
 
 `check` reads `src/lib.rs` (or `src/main.rs`), lowers each function with a
@@ -153,6 +154,24 @@ the ref you pin:
 ```
 
 A counterexample or a strict-mode failure fails the step, using the exit codes above.
+
+### Suggested bounds
+
+`--suggest` finds, for each counterexample, an upper bound on one integer
+parameter under which the function is proven, and prints it as a `requires`
+attribute:
+
+```text
+fn add_ten: counterexample: assertion `ensures result < 100` may fail (at src/lib.rs:21)
+    x = 90
+    suggestion: add #[requires(x < 90)] to prove it
+```
+
+Each suggestion is checked: the verifier re-runs with the bound added, and only a
+proof is suggested. The search covers parameters up to 32 bits and one bound at
+a time. A function that needs a bound on two parameters, or a lower bound, gets
+no suggestion. Suggestions cost extra verification runs, which is why the flag
+is opt-in.
 
 ### Reproducer tests
 

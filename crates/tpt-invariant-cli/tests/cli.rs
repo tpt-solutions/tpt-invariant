@@ -279,6 +279,29 @@ fn reproducers_test_each_counterexample_and_skip_the_rest() {
 }
 
 #[test]
+fn suggest_names_a_bound_that_proves_the_function() {
+    let dir = fixture(
+        "suggest",
+        "#[ensures(result < 100)] fn add_ten(x: u8) -> u8 { x + 10 }",
+    );
+    let output = check(&dir, &["--suggest", "--format", "json"]);
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
+    let text = stdout(&output);
+    // 89 + 10 is below 100 and 90 + 10 is not, so the largest bound is `x < 90`.
+    assert!(
+        text.contains("\"suggestion\":\"#[requires(x < 90)]\""),
+        "{text}"
+    );
+    // The suggested bound is a proof: with it, the function verifies.
+    let dir = fixture(
+        "suggest_check",
+        "#[requires(x < 90)] #[ensures(result < 100)] fn add_ten(x: u8) -> u8 { x + 10 }",
+    );
+    let output = check(&dir, &[]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+}
+
+#[test]
 fn an_unknown_package_is_an_internal_error() {
     let dir = fixture("package_select", CONTRACTS);
     let output = check(&dir, &["-p", "no-such-package"]);
