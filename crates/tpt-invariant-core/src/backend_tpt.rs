@@ -17,7 +17,10 @@ use std::time::Duration;
 
 use tpt_solver_check::bv::{check_bv_formula_model, check_bv_unsat};
 use tpt_solver_check::outcome::Outcome as Kernel;
-use tpt_solver_core::bv::{BvAssertion, BvFormula, BvOutcome, BvTerm, solve_bv_formulas};
+use tpt_solver_core::bv::{
+    BvAssertion, BvFormula, BvOutcome, BvTerm, solve_bv_formulas_cancellable,
+};
+use tpt_solver_core::cancel::Cancel;
 
 use crate::solver::{Assignment, BvExpr, BvOp, Formula, Outcome, Query, Solver, UnknownReason};
 
@@ -42,8 +45,9 @@ impl Solver for TptSolver {
     type Model = Assignment;
 
     /// The conflict budget bounds the work. With a timeout, the engine runs on a
-    /// worker thread and the answer is abandoned once the timeout passes. See
-    /// [`solve_with_timeout`] for the cost of that.
+    /// worker thread. Once the timeout passes, the bit-blasting search is told to
+    /// stop, so it does not keep using CPU. The linear proof attempt has no
+    /// cancellation hook, so it runs to its fuel.
     fn check(&mut self, query: &Query, timeout: Option<Duration>) -> Outcome<Assignment> {
         // The linear encoding can prove UNSAT, and it is tried first. Its other
         // answers are not used: a SAT answer may be fractional, and a timeout
@@ -72,11 +76,16 @@ impl Solver for TptSolver {
 
         let fuel = self.fuel;
         let job_formulas = formulas.clone();
+        let cancel = Cancel::shared();
+        let job_cancel = cancel.clone();
         let answer = match run_limited(timeout, move || {
-            solve_bv_formulas(var_count, &job_formulas, fuel)
+            solve_bv_formulas_cancellable(var_count, &job_formulas, fuel, &job_cancel)
         }) {
             Limited::Done(answer) => answer,
-            Limited::TimedOut => return Outcome::Unknown(UnknownReason::Timeout),
+            Limited::TimedOut => {
+                cancel.request();
+                return Outcome::Unknown(UnknownReason::Timeout);
+            }
             Limited::Failed => {
                 return Outcome::Unknown(UnknownReason::Unsupported(
                     "the solver stopped without an answer".into(),
