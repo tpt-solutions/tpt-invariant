@@ -510,6 +510,19 @@ mod tests {
     }
 
     #[test]
+    fn chained_overflow_checks_are_proven() {
+        // Two overflow checks: the second depends on the carry of the first.
+        let body = lower("#[requires(n < 100)] fn f(n: u8) -> u8 { let k = n + n; k + 10 }");
+        let types = infer_types(&body).expect("types infer");
+        let set = generate_vcs(&body, &Options::default()).expect("supported");
+        assert!(!set.vcs.is_empty());
+        for vc in &set.vcs {
+            let q = vc_query(&types, vc).expect("translates");
+            assert!(prove_unsat(&q, FUEL), "VC {:?}", vc.kind);
+        }
+    }
+
+    #[test]
     fn nonlinear_queries_are_not_proven() {
         // Variable multiplication is outside the linear fragment.
         let body = lower("fn m(x: u8, y: u8) -> u8 { x * y }");
