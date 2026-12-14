@@ -546,6 +546,7 @@ dependencies = [
  "anyhow",
  "clap",
  "serde_json",
+ "syn 2.0.119",
  "tpt-invariant-core",
 ]
 

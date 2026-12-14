@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use tpt_invariant_core::lower::{Contracts, lower_verifiable, verifiable_fns};
+use tpt_invariant_core::lower::{Contracts, Verifiable, lower_verifiable, verifiable_fns};
 use tpt_invariant_core::solver::Enumerate;
 use tpt_invariant_core::source::load_crate;
 use tpt_invariant_core::symbolic::Options;
@@ -71,6 +71,11 @@ struct CheckArgs {
     /// Bounded-verification depth.
     #[arg(long, value_name = "N", default_value_t = DEFAULT_BOUND, value_parser = clap::value_parser!(u32).range(1..))]
     bound: u32,
+
+    /// Write a Rust test module that reproduces each counterexample to this
+    /// file. Needs one package (`-p`).
+    #[arg(long, value_name = "PATH")]
+    reproducers: Option<PathBuf>,
 
     /// Wall-clock limit for each solver query, in seconds. A query past it is
     /// reported as unknown. Under `--prove` it also gates the inductive step.
@@ -240,6 +245,9 @@ struct FnReport {
     file: Option<String>,
     /// The file the function is in, as loaded, for reading source lines.
     source: Option<PathBuf>,
+    /// The `(name, type)` of each parameter, when a reproducer test can call the
+    /// function. `None` otherwise (see `reproducible_params`).
+    params: Option<Vec<(String, String)>>,
 }
 
 /// A file path for the report: relative to `base` when possible, with forward
@@ -284,6 +292,14 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
     let gate = args.prove.then(|| Duration::from_secs(args.timeout));
     let contracted = verifiable_fns(&file.items);
     let contracts = Contracts::from_verifiable(&contracted);
+    let root_fns: Vec<String> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Fn(func) => Some(func.sig.ident.to_string()),
+            _ => None,
+        })
+        .collect();
     // Every contracted function is verified, even under `--function`, since a
     // caller's verdict depends on its callees.
     let mut reports = Vec::new();
@@ -308,6 +324,7 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
             callees,
             file,
             source,
+            params: reproducible_params(func, &root_fns),
         });
     }
     require_callees_proven(&mut reports);
@@ -317,6 +334,156 @@ fn verify_all(root: &Path, args: &CheckArgs) -> Result<Vec<FnReport>> {
             .is_none_or(|only| only == report.name)
     });
     Ok(reports)
+}
+
+/// The `(name, type)` of each parameter of a crate-root free function whose
+/// parameters are all plain integers or `bool`. `None` otherwise: a test can
+/// only call a root-level function, with values of a type it can write down.
+fn reproducible_params(func: &Verifiable, root_fns: &[String]) -> Option<Vec<(String, String)>> {
+    if func.self_type.is_some() || !root_fns.contains(&func.name) {
+        return None;
+    }
+    func.item
+        .sig
+        .inputs
+        .iter()
+        .map(|arg| {
+            let syn::FnArg::Typed(param) = arg else {
+                return None;
+            };
+            let syn::Pat::Ident(pat) = &*param.pat else {
+                return None;
+            };
+            let syn::Type::Path(ty) = &*param.ty else {
+                return None;
+            };
+            let ty = ty.path.get_ident()?.to_string();
+            let plain = ty == "bool"
+                || matches!(
+                    ty.as_str(),
+                    "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+                );
+            plain.then(|| (pat.ident.to_string(), ty))
+        })
+        .collect()
+}
+
+/// What a reproducer test checks for one counterexample.
+enum Check {
+    /// The call must not panic. Overflow, division by zero, a failed `assert!`
+    /// and unreachable code are all panics at run time.
+    NoPanic,
+    /// The `ensures` expression must hold for the call's result.
+    Ensures(String),
+}
+
+/// The check for a VC message, or why the VC has no reproducer.
+fn check_for(vc: &str) -> std::result::Result<Check, &'static str> {
+    let Some(inner) = vc
+        .strip_prefix("assertion `")
+        .and_then(|rest| rest.strip_suffix("` may fail"))
+    else {
+        return Ok(Check::NoPanic);
+    };
+    if inner.starts_with("invariant ") {
+        return Err("a loop invariant has no run-time check to reproduce");
+    }
+    if inner.starts_with("requires ") {
+        return Err("a callee's precondition, which the caller's test does not state");
+    }
+    match inner.strip_prefix("ensures ") {
+        Some(expr) if expr.contains("old(") => Err("the ensures clause uses old()"),
+        Some(expr) => Ok(Check::Ensures(expr.to_owned())),
+        None => Ok(Check::NoPanic),
+    }
+}
+
+/// The reproducer test for one counterexample, or the reason it has none.
+fn reproducer(
+    report: &FnReport,
+    vc: &str,
+    witness: &[(String, String)],
+) -> std::result::Result<String, String> {
+    let params = report
+        .params
+        .as_ref()
+        .ok_or("not a crate-root function with integer or bool parameters")?;
+    let check = check_for(vc).map_err(str::to_owned)?;
+    let mut body = String::new();
+    let mut args = Vec::new();
+    for (name, ty) in params {
+        let value = match witness.iter().find(|(n, _)| n == name) {
+            Some((_, value)) => value.clone(),
+            // A parameter the failing query does not constrain can take any value.
+            None if ty == "bool" => "false".to_owned(),
+            None => "0".to_owned(),
+        };
+        let valid = if ty == "bool" {
+            value == "true" || value == "false"
+        } else {
+            value.parse::<i128>().is_ok()
+        };
+        if !valid {
+            return Err(format!("the witness for `{name}` is not a {ty} value"));
+        }
+        let _ = writeln!(body, "    let {name}: {ty} = {value};");
+        args.push(name.clone());
+    }
+    let call = format!("{}({})", report.name, args.join(", "));
+    match check {
+        Check::NoPanic => {
+            let _ = writeln!(body, "    let _ = {call};");
+        }
+        Check::Ensures(expr) => {
+            let _ = writeln!(body, "    let result = {call};");
+            let _ = writeln!(
+                body,
+                "    assert!({expr}, \"the ensures clause should hold for this input\");"
+            );
+        }
+    }
+    let witness_text: Vec<String> = witness.iter().map(|(n, v)| format!("{n} = {v}")).collect();
+    Ok(format!(
+        "/// Counterexample: {vc}. Witness: {}.\n\
+         /// Fails while the counterexample stands, and passes once the code is fixed.\n\
+         #[test]\n\
+         fn reproduce_{}() {{\n{body}}}\n",
+        witness_text.join(", "),
+        report.name,
+    ))
+}
+
+/// The source of a test module with one reproducer per counterexample.
+/// Functions that have no reproducer are listed as skipped, with the reason.
+fn reproducer_source(reports: &[FnReport]) -> String {
+    let mut out = String::from(
+        "// Generated by `cargo invariant check --reproducers`. Each test reproduces the\n\
+         // counterexample for one function. It fails while the counterexample stands,\n\
+         // and passes once the code is fixed.\n\
+         //\n\
+         // Include this module under `#[cfg(test)]` at the crate root, for example in\n\
+         // src/lib.rs:\n\
+         //\n\
+         //     #[cfg(test)]\n\
+         //     mod invariant_reproducers;\n\n\
+         #![allow(clippy::all, unused_imports)]\n\n\
+         use crate::*;\n\n",
+    );
+    for report in reports {
+        let Verdict::Counterexample { vc, witness, .. } = &report.verdict else {
+            continue;
+        };
+        match reproducer(report, vc, witness) {
+            Ok(test) => {
+                out.push_str(&test);
+                out.push('\n');
+            }
+            Err(reason) => {
+                let _ = writeln!(out, "// skipped {}: {reason}", report.name);
+            }
+        }
+    }
+    out
 }
 
 /// A proof that assumes a callee's contract holds only if the callee is
@@ -654,6 +821,9 @@ fn print_sarif(reports: &[FnReport], prove: bool) {
 fn run_check(args: &CheckArgs) -> Result<u8> {
     let roots = crate_roots(args.package.as_deref())?;
     let multiple = roots.len() > 1;
+    if args.reproducers.is_some() && multiple {
+        bail!("--reproducers needs one package: pass -p");
+    }
     let mut reports = Vec::new();
     for (package, root) in &roots {
         for mut report in verify_all(root, args)? {
@@ -667,6 +837,11 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
         Format::Text => print_text(&reports, args.prove, use_color(args.color)),
         Format::Json => print_json(&reports, args.prove),
         Format::Sarif => print_sarif(&reports, args.prove),
+    }
+    if let Some(path) = &args.reproducers {
+        std::fs::write(path, reproducer_source(&reports))
+            .with_context(|| format!("writing {}", path.display()))?;
+        eprintln!("wrote reproducers to {}", path.display());
     }
     Ok(exit_code(&reports, args.strict))
 }

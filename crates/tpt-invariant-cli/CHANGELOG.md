@@ -18,6 +18,11 @@ versions may contain breaking changes.
   witnesses in text and JSON output.
 - Optional `tpt-solver` feature, which selects the `tpt-solver` backend. The
   default backend is exhaustive enumeration.
+- `--format sarif`: SARIF 2.1.0 output for GitHub code scanning. Findings carry
+  their rule, level, witness and, for counterexamples, the failing line.
+- `--reproducers <PATH>`: writes a test module with one test per counterexample
+  (for a crate-root function with integer or `bool` parameters). Each test fails
+  while the counterexample stands.
 - Crate-level README and this changelog.
 
 ### Notes

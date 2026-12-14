@@ -258,6 +258,27 @@ fn sarif_has_no_results_for_a_verified_crate() {
 }
 
 #[test]
+fn reproducers_test_each_counterexample_and_skip_the_rest() {
+    let dir = fixture("reproducers", KNOWN_BUGS);
+    let out = dir.join("reproducers.rs");
+    let output = check(&dir, &["--reproducers", "reproducers.rs"]);
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
+    let module = std::fs::read_to_string(&out).expect("the module is written");
+    assert!(module.contains("fn reproduce_increment() {"), "{module}");
+    assert!(module.contains("let x: u8 = 255;"), "{module}");
+    assert!(module.contains("let _ = increment(x);"), "{module}");
+    assert!(module.contains("fn reproduce_add_ten() {"), "{module}");
+    assert!(module.contains("let result = add_ten(x);"), "{module}");
+    assert!(module.contains("assert!(result < 100,"), "{module}");
+    // The loop invariant has no run-time check, so it gets no test.
+    assert!(
+        module.contains("// skipped stops_early: a loop invariant"),
+        "{module}"
+    );
+    assert!(!module.contains("fn reproduce_stops_early"), "{module}");
+}
+
+#[test]
 fn an_unknown_package_is_an_internal_error() {
     let dir = fixture("package_select", CONTRACTS);
     let output = check(&dir, &["-p", "no-such-package"]);

@@ -101,6 +101,8 @@ cargo invariant check -p my-crate        # one package of a workspace
 cargo invariant check --timeout 10       # seconds allowed for each solver query (default 2)
 cargo invariant check --format json      # machine-readable output
 cargo invariant check --format sarif     # SARIF 2.1.0 for GitHub code scanning
+cargo invariant check -p my-crate --reproducers src/invariant_reproducers.rs
+                                         # a test per counterexample; see below
 cargo invariant check --color never      # plain text (auto colours a terminal unless NO_COLOR is set)
 ```
 
@@ -150,6 +152,24 @@ the ref you pin:
 ```
 
 A counterexample or a strict-mode failure fails the step, using the exit codes above.
+
+### Reproducer tests
+
+`--reproducers <PATH>` writes a Rust test module with one test per
+counterexample. Each test calls the function with the witness values and fails
+while the counterexample stands, so it is a regression test: it passes once the
+code is fixed. Overflow, division by zero and failed assertions become "the call
+does not panic". Violated `ensures` clauses become "the ensures clause holds for
+the result". Loop invariants and functions that are not at the crate root, or
+take non-integer parameters, are listed as skipped in the file.
+
+To use it, include the module under `#[cfg(test)]` at the crate root:
+
+```rust
+// src/lib.rs
+#[cfg(test)]
+mod invariant_reproducers;
+```
 
 To show findings in GitHub code scanning, write the SARIF report to a file and
 upload it. The upload step runs even when the check fails:
