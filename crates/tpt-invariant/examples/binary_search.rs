@@ -2,14 +2,15 @@
 //! provable for every target.
 //!
 //! The default backend cannot decide the three-variable queries here, and the
-//! default run reports `bounded`. Verify it with the solver backend:
+//! default run reports `bounded`. The proof needs the solver backend
+//! (`--features tpt-solver`, with `--prove`, about 15 seconds at the default
+//! per-query limit).
 //!
-//! ```text
-//! cargo invariant check --prove --features tpt-solver
-//! ```
-//!
-//! That proof takes about 80 seconds. It is kept out of the default corpus
-//! for that reason.
+//! `cargo invariant check` walks only the package's library and binary
+//! targets, not `examples/`, so it does not check this file. To check it, copy
+//! the functions into a `src/main.rs` of a scratch package and run
+//! `cargo invariant check --prove --features tpt-solver` there. The example is
+//! kept out of the default corpus for that reason.
 
 #![allow(clippy::must_use_candidate)] // Demo functions are called from `main` for their output.
 
