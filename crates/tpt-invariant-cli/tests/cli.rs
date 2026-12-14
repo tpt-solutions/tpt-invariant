@@ -114,9 +114,10 @@ fn the_text_report_for_the_known_bugs_is_stable() {
     let dir = fixture("known_bugs_text", KNOWN_BUGS);
     let output = check(&dir, &[]);
     assert_eq!(code(&output), 1);
-    assert_eq!(
-        stdout(&output),
-        r"fn increment: counterexample: arithmetic overflow in `+` on u8 (at src/lib.rs:14)
+    // Both witnesses for `add_ten` are valid (95 + 10 and 90 + 10 are both at least
+    // 100). The solver backend picks a different one than enumeration does.
+    let add_ten_witness = if cfg!(feature = "tpt-solver") { "95" } else { "90" };
+    let golden = r"fn increment: counterexample: arithmetic overflow in `+` on u8 (at src/lib.rs:14)
     12 | #[requires(true)]
     13 | pub fn increment(x: u8) -> u8 {
     14 |     x + 1
@@ -144,8 +145,12 @@ fn stops_early: counterexample: assertion `invariant i < 10` may fail (at src/li
        |     ^^^^^^^^^^^^^^
     35 |         invariant!(i < 10);
 4 function(s): 0 proven, 4 other
-"
+";
+    let expected = golden.replace(
+        "    x = 90\nfn quotient",
+        &format!("    x = {add_ten_witness}\nfn quotient"),
     );
+    assert_eq!(stdout(&output), expected);
 }
 
 #[test]
