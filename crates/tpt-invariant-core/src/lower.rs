@@ -8,9 +8,16 @@
 //! binding patterns, with guards), calls of free functions, the methods `abs`,
 //! `min`, `max`, `wrapping_add`, `wrapping_sub` and `wrapping_mul`, `assert!`,
 //! `assert_eq!`, `assert_ne!` (and their `debug_` forms), `panic!`,
-//! `unreachable!`, `as` casts between integers and `bool`, and `invariant!(..)`
-//! inside a loop body. Anything else is
-//! rejected with a span-accurate "not supported in the MVP subset" error.
+//! `unreachable!`, `as` casts between integers and `bool`, `invariant!(..)`
+//! inside a loop body, and fixed-size arrays of integers or `bool`. Anything
+//! else is rejected with a span-accurate "not supported in the MVP subset"
+//! error.
+//!
+//! An array of length `N` is scalarised: each element is its own local, named
+//! `a[k]`. A read `a[i]` asserts `i < N` and selects the element with a chain
+//! of [`Rvalue::Ite`]. A write `a[i] = v` assigns each element
+//! `if i == k { v } else { old }`. Arrays are limited to [`MAX_ARRAY_LEN`]
+//! elements, so the chain stays short.
 
 use std::fmt::Display;
 
@@ -24,6 +31,18 @@ use crate::cfg::{
     BasicBlock, BinOp, BlockId, Body, Constant, IntTy, LocalDecl, LocalId, LocalKind, LoopEntry,
     Operand, Rvalue, Statement, Terminator, Ty, UnOp,
 };
+
+/// The longest array the lowering accepts.
+pub const MAX_ARRAY_LEN: usize = 256;
+
+/// What a name is bound to in a lexical scope.
+#[derive(Clone)]
+enum Slot {
+    /// A scalar local.
+    Scalar(LocalId),
+    /// An array, as its elements in order.
+    Array(Vec<LocalId>),
+}
 
 /// Lowers one free function to a CFG [`Body`].
 ///
@@ -97,8 +116,18 @@ fn lower_fn_in(
         if !is_plain_ident(ident) {
             return unsupported(ident, "`ref` and `@` parameter patterns");
         }
-        let ty = parse_ty(&pat_ty.ty)?;
         let name = ident.ident.to_string();
+        if let Some((elem, len)) = parse_array_ty(&pat_ty.ty)? {
+            let mut elems = Vec::with_capacity(len);
+            for k in 0..len {
+                let id = builder.new_local(format!("{name}[{k}]"), Some(elem), LocalKind::Param);
+                params.push(id);
+                elems.push(id);
+            }
+            builder.bind_array(name, elems);
+            continue;
+        }
+        let ty = parse_ty(&pat_ty.ty)?;
         let id = builder.new_local(name.clone(), Some(ty), LocalKind::Param);
         builder.bind(name, id);
         params.push(id);
@@ -500,6 +529,53 @@ fn parse_ty(ty: &syn::Type) -> syn::Result<Ty> {
     unsupported(ty, "this type (only integers and `bool` are supported)")
 }
 
+/// `[T; N]`: the element type and the length. `None` for any other type.
+fn parse_array_ty(ty: &syn::Type) -> syn::Result<Option<(Ty, usize)>> {
+    let syn::Type::Array(array) = ty else {
+        return Ok(None);
+    };
+    let elem = parse_ty(&array.elem)?;
+    Ok(Some((elem, array_len(&array.len)?)))
+}
+
+/// The source text of an indexing expression `a[i]`, for messages.
+fn index_text(index: &syn::ExprIndex) -> String {
+    format!(
+        "{}[{}]",
+        index.expr.to_token_stream(),
+        index.index.to_token_stream()
+    )
+}
+
+/// The length written as an integer literal, checked against the limits.
+fn array_len(expr: &Expr) -> syn::Result<usize> {
+    let Expr::Lit(lit) = expr else {
+        return unsupported(expr, "array lengths other than integer literals");
+    };
+    let Lit::Int(int) = &lit.lit else {
+        return unsupported(expr, "array lengths other than integer literals");
+    };
+    let len = int.base10_parse::<usize>()?;
+    if len == 0 {
+        return Err(err(expr, "zero-length arrays are not supported"));
+    }
+    if len > MAX_ARRAY_LEN {
+        return Err(err(
+            expr,
+            format!("arrays longer than {MAX_ARRAY_LEN} elements are not supported"),
+        ));
+    }
+    Ok(len)
+}
+
+/// The constant `value` of type `usize`, as an index operand.
+fn usize_const(value: usize) -> Operand {
+    Operand::Const(Constant::Int {
+        value: value as u128,
+        ty: Some(IntTy::Usize),
+    })
+}
+
 fn plain_binop(op: &SynBinOp) -> Option<BinOp> {
     Some(match op {
         SynBinOp::Add(_) => BinOp::Add,
@@ -543,7 +619,7 @@ struct Builder {
     locals: Vec<LocalDecl>,
     blocks: Vec<PendingBlock>,
     cur: BlockId,
-    scopes: Vec<Vec<(String, LocalId)>>,
+    scopes: Vec<Vec<(String, Slot)>>,
     /// The enclosing loops, innermost last.
     loops: Vec<LoopCtx>,
     /// The return type, which `result` in an `ensures` clause has.
@@ -794,18 +870,110 @@ impl Builder {
     }
 
     fn bind(&mut self, name: String, id: LocalId) {
+        self.bind_slot(name, Slot::Scalar(id));
+    }
+
+    fn bind_array(&mut self, name: String, elems: Vec<LocalId>) {
+        self.bind_slot(name, Slot::Array(elems));
+    }
+
+    fn bind_slot(&mut self, name: String, slot: Slot) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.push((name, id));
+            scope.push((name, slot));
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<LocalId> {
+    /// What `name` is bound to in the innermost scope that binds it.
+    fn lookup_entry(&self, name: &str) -> Option<Slot> {
         self.scopes
             .iter()
             .rev()
             .flat_map(|scope| scope.iter().rev())
             .find(|entry| entry.0 == name)
-            .map(|entry| entry.1)
+            .map(|entry| entry.1.clone())
+    }
+
+    /// The scalar local `name` is bound to, if it is a scalar.
+    fn lookup(&self, name: &str) -> Option<LocalId> {
+        match self.lookup_entry(name)? {
+            Slot::Scalar(id) => Some(id),
+            Slot::Array(_) => None,
+        }
+    }
+
+    /// The elements of the local array `expr`, which must be a plain name.
+    fn array_base(&self, expr: &Expr) -> syn::Result<Vec<LocalId>> {
+        if let Expr::Path(path) = expr {
+            if let Some(Slot::Array(elems)) = local_name(path).and_then(|n| self.lookup_entry(&n)) {
+                return Ok(elems);
+            }
+        }
+        unsupported(expr, "indexing other than a local array")
+    }
+
+    /// Asserts that `index < len`. `text` describes the access in messages.
+    fn assert_in_bounds(&mut self, index: Operand, len: usize, text: &str) {
+        let cond = self.assign_temp(
+            Rvalue::Binary {
+                op: BinOp::Lt,
+                lhs: index,
+                rhs: usize_const(len),
+            },
+            Some(Ty::Bool),
+        );
+        self.emit(Statement::Assert {
+            cond: Operand::Local(cond),
+            text: format!("{text} index in bounds, length {len}"),
+        });
+    }
+
+    /// `elems[index]`, after the bounds check.
+    fn read_elem(&mut self, elems: &[LocalId], index: Operand, text: &str) -> Operand {
+        self.assert_in_bounds(index, elems.len(), text);
+        let mut acc = Operand::Local(elems[0]);
+        for (k, elem) in elems.iter().enumerate().skip(1) {
+            let is_k = self.assign_temp(
+                Rvalue::Binary {
+                    op: BinOp::Eq,
+                    lhs: index,
+                    rhs: usize_const(k),
+                },
+                Some(Ty::Bool),
+            );
+            acc = Operand::Local(self.assign_temp(
+                Rvalue::Ite {
+                    cond: Operand::Local(is_k),
+                    then: Operand::Local(*elem),
+                    els: acc,
+                },
+                None,
+            ));
+        }
+        acc
+    }
+
+    /// `elems[index] = value`, after the bounds check. Each element keeps its
+    /// old value unless `index` names it.
+    fn write_elem(&mut self, elems: &[LocalId], index: Operand, value: Operand, text: &str) {
+        self.assert_in_bounds(index, elems.len(), text);
+        for (k, elem) in elems.iter().enumerate() {
+            let is_k = self.assign_temp(
+                Rvalue::Binary {
+                    op: BinOp::Eq,
+                    lhs: index,
+                    rhs: usize_const(k),
+                },
+                Some(Ty::Bool),
+            );
+            self.emit(Statement::Assign {
+                dst: *elem,
+                rvalue: Rvalue::Ite {
+                    cond: Operand::Local(is_k),
+                    then: value,
+                    els: Operand::Local(*elem),
+                },
+            });
+        }
     }
 
     /// Lowers a block. Its tail expression, if any, is the block's value.
@@ -832,15 +1000,32 @@ impl Builder {
     }
 
     fn lower_let(&mut self, local: &syn::Local) -> syn::Result<()> {
-        let (pat, ty) = match &local.pat {
-            Pat::Type(pat_ty) => (&*pat_ty.pat, Some(parse_ty(&pat_ty.ty)?)),
+        let (pat, declared) = match &local.pat {
+            Pat::Type(pat_ty) => (&*pat_ty.pat, Some(&*pat_ty.ty)),
             other => (other, None),
+        };
+        let array = match declared {
+            Some(ty) => parse_array_ty(ty)?,
+            None => None,
+        };
+        let ty = match (declared, array) {
+            (Some(ty), None) => Some(parse_ty(ty)?),
+            _ => None,
         };
         let Some(init) = &local.init else {
             return unsupported(local, "`let` without an initializer");
         };
         if init.diverge.is_some() {
             return unsupported(local, "`let ... else`");
+        }
+        if let Some(elems) = self.lower_array_elems(&init.expr, array.map(|(_, n)| n))? {
+            return self.bind_array_let(pat, elems, array.map(|(elem, _)| elem));
+        }
+        if array.is_some() {
+            return unsupported(
+                &init.expr,
+                "an initializer that is not an array of the declared length",
+            );
         }
         let value = self.lower_value(&init.expr)?;
         match pat {
@@ -857,6 +1042,84 @@ impl Builder {
             other => return unsupported(other, "this `let` pattern"),
         }
         Ok(())
+    }
+
+    /// Binds the elements of an array `let` as the array `pat`.
+    fn bind_array_let(
+        &mut self,
+        pat: &Pat,
+        elems: Vec<Operand>,
+        elem_ty: Option<Ty>,
+    ) -> syn::Result<()> {
+        match pat {
+            Pat::Wild(_) => Ok(()),
+            Pat::Ident(ident) if is_plain_ident(ident) => {
+                let name = ident.ident.to_string();
+                let mut ids = Vec::with_capacity(elems.len());
+                for (k, value) in elems.into_iter().enumerate() {
+                    let id = self.new_local(format!("{name}[{k}]"), elem_ty, LocalKind::User);
+                    self.emit(Statement::Assign {
+                        dst: id,
+                        rvalue: Rvalue::Use(value),
+                    });
+                    ids.push(id);
+                }
+                self.bind_array(name, ids);
+                Ok(())
+            }
+            other => unsupported(other, "this `let` pattern"),
+        }
+    }
+
+    /// The element operands of an array-valued expression: an array literal,
+    /// `[e; N]`, or a local array. `Ok(None)` when `expr` is not array-valued.
+    /// `want` is the length the context requires, if any. The elements are
+    /// evaluated here, in order.
+    fn lower_array_elems(
+        &mut self,
+        expr: &Expr,
+        want: Option<usize>,
+    ) -> syn::Result<Option<Vec<Operand>>> {
+        let elems = match expr {
+            Expr::Paren(paren) => return self.lower_array_elems(&paren.expr, want),
+            Expr::Group(group) => return self.lower_array_elems(&group.expr, want),
+            Expr::Array(array) => array
+                .elems
+                .iter()
+                .map(|elem| self.lower_value(elem))
+                .collect::<syn::Result<Vec<_>>>()?,
+            Expr::Repeat(repeat) => {
+                let len = array_len(&repeat.len)?;
+                let value = self.lower_value(&repeat.expr)?;
+                vec![value; len]
+            }
+            Expr::Path(path) => {
+                let Some(Slot::Array(ids)) = local_name(path).and_then(|n| self.lookup_entry(&n))
+                else {
+                    return Ok(None);
+                };
+                ids.into_iter().map(Operand::Local).collect()
+            }
+            _ => return Ok(None),
+        };
+        if elems.is_empty() {
+            return Err(err(expr, "zero-length arrays are not supported"));
+        }
+        if elems.len() > MAX_ARRAY_LEN {
+            return Err(err(
+                expr,
+                format!("arrays longer than {MAX_ARRAY_LEN} elements are not supported"),
+            ));
+        }
+        if let Some(want) = want {
+            if elems.len() != want {
+                return Err(err(
+                    expr,
+                    format!("expected an array of length {want}, found {}", elems.len()),
+                ));
+            }
+        }
+        Ok(Some(elems))
     }
 
     /// Lowers an expression that must produce a value.
@@ -891,17 +1154,19 @@ impl Builder {
             Expr::Paren(paren) => self.lower_expr(&paren.expr),
             Expr::Group(group) => self.lower_expr(&group.expr),
             Expr::Path(path) => match local_name(path) {
-                Some(name) => self
-                    .lookup(&name)
-                    .map(|id| Some(Operand::Local(id)))
-                    .ok_or_else(|| {
-                        err(
-                            path,
-                            format!(
-                                "unknown name `{name}`: constants and paths are not supported in the MVP subset"
-                            ),
-                        )
-                    }),
+                Some(name) => match self.lookup_entry(&name) {
+                    Some(Slot::Scalar(id)) => Ok(Some(Operand::Local(id))),
+                    Some(Slot::Array(_)) => unsupported(
+                        path,
+                        "an array used as a value (only indexing, `.len()`, and `let` or assignment from an array are supported)",
+                    ),
+                    None => Err(err(
+                        path,
+                        format!(
+                            "unknown name `{name}`: constants and paths are not supported in the MVP subset"
+                        ),
+                    )),
+                },
                 None => unsupported(path, "paths other than local variables"),
             },
             Expr::Unary(unary) => {
@@ -918,12 +1183,7 @@ impl Builder {
             }
             Expr::Binary(bin) => self.lower_binary(bin),
             Expr::Assign(assign) => {
-                let dst = self.lower_place(&assign.left)?;
-                let value = self.lower_value(&assign.right)?;
-                self.emit(Statement::Assign {
-                    dst,
-                    rvalue: Rvalue::Use(value),
-                });
+                self.lower_assign(assign)?;
                 Ok(None)
             }
             Expr::If(if_expr) => self.lower_if(if_expr),
@@ -961,12 +1221,63 @@ impl Builder {
             Expr::Continue(cont) => self.lower_continue(cont),
             Expr::Let(_) => unsupported(expr, "`if let` and `while let`"),
             Expr::Cast(cast) => self.lower_cast(cast),
-            Expr::Index(_) => unsupported(expr, "indexing"),
+            Expr::Index(index) => self.lower_index(index).map(Some),
+            Expr::Array(_) | Expr::Repeat(_) => {
+                unsupported(expr, "an array expression outside `let` and assignment")
+            }
             Expr::Field(_) => unsupported(expr, "field access"),
             Expr::Closure(_) => unsupported(expr, "closures"),
             Expr::Range(_) => unsupported(expr, "ranges outside `for` loops"),
             _ => unsupported(expr, "this expression form"),
         }
+    }
+
+    /// `a[i]` as a value.
+    fn lower_index(&mut self, index: &syn::ExprIndex) -> syn::Result<Operand> {
+        let elems = self.array_base(&index.expr)?;
+        let i = self.lower_value(&index.index)?;
+        Ok(self.read_elem(&elems, i, &index_text(index)))
+    }
+
+    /// `place = value`. A whole-array assignment copies each element.
+    fn lower_assign(&mut self, assign: &syn::ExprAssign) -> syn::Result<()> {
+        if let Expr::Index(index) = &*assign.left {
+            let value = self.lower_value(&assign.right)?;
+            let elems = self.array_base(&index.expr)?;
+            let i = self.lower_value(&index.index)?;
+            let text = index_text(index);
+            self.write_elem(&elems, i, value, &text);
+            return Ok(());
+        }
+        if let Expr::Path(path) = &*assign.left {
+            if let Some(Slot::Array(dst)) = local_name(path).and_then(|n| self.lookup_entry(&n)) {
+                let Some(src) = self.lower_array_elems(&assign.right, Some(dst.len()))? else {
+                    return unsupported(
+                        &assign.right,
+                        "an assignment to an array from a non-array",
+                    );
+                };
+                // Copy the source first, so that `a = [a[1], a[0]]` reads the old values.
+                let temps: Vec<LocalId> = src
+                    .into_iter()
+                    .map(|value| self.assign_temp(Rvalue::Use(value), None))
+                    .collect();
+                for (dst, tmp) in dst.into_iter().zip(temps) {
+                    self.emit(Statement::Assign {
+                        dst,
+                        rvalue: Rvalue::Use(Operand::Local(tmp)),
+                    });
+                }
+                return Ok(());
+            }
+        }
+        let dst = self.lower_place(&assign.left)?;
+        let value = self.lower_value(&assign.right)?;
+        self.emit(Statement::Assign {
+            dst,
+            rvalue: Rvalue::Use(value),
+        });
+        Ok(())
     }
 
     fn lower_place(&self, expr: &Expr) -> syn::Result<LocalId> {
@@ -979,6 +1290,24 @@ impl Builder {
     }
 
     fn lower_binary(&mut self, bin: &syn::ExprBinary) -> syn::Result<Option<Operand>> {
+        if let (Expr::Index(index), Some(bin_op)) = (&*bin.left, compound_binop(&bin.op)) {
+            // `a[i] op= v` reads the element, applies `op`, and writes it back.
+            let elems = self.array_base(&index.expr)?;
+            let i = self.lower_value(&index.index)?;
+            let rhs = self.lower_value(&bin.right)?;
+            let text = index_text(index);
+            let current = self.read_elem(&elems, i, &text);
+            let updated = self.assign_temp(
+                Rvalue::Binary {
+                    op: bin_op,
+                    lhs: current,
+                    rhs,
+                },
+                None,
+            );
+            self.write_elem(&elems, i, Operand::Local(updated), &text);
+            return Ok(None);
+        }
         match &bin.op {
             SynBinOp::And(_) => self.lower_short_circuit(bin, true),
             SynBinOp::Or(_) => self.lower_short_circuit(bin, false),
@@ -1465,7 +1794,7 @@ impl Builder {
         let Some(func) = path_name(path) else {
             return unsupported(call, "calls through qualified or generic paths");
         };
-        if self.lookup(&func).is_some() {
+        if self.lookup_entry(&func).is_some() {
             return unsupported(call, "calling a local variable");
         }
         // `Self::name` inside an associated function names the function's own type.
@@ -1576,6 +1905,11 @@ impl Builder {
 
     fn lower_method(&mut self, method: &syn::ExprMethodCall) -> syn::Result<Option<Operand>> {
         let name = method.method.to_string();
+        if name == "len" && method.args.is_empty() && method.turbofish.is_none() {
+            if let Ok(elems) = self.array_base(&method.receiver) {
+                return Ok(Some(usize_const(elems.len())));
+            }
+        }
         let arity = match name.as_str() {
             "abs" => 0,
             "min" | "max" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" => 1,

@@ -415,6 +415,11 @@ fn unify_rvalue(
             Ok(())
         }
         Rvalue::Cast { to, .. } => constrain(body, types, dst_op, *to, changed),
+        Rvalue::Ite { cond, then, els } => {
+            constrain(body, types, *cond, Ty::Bool, changed)?;
+            unify(body, types, dst_op, *then, changed)?;
+            unify(body, types, dst_op, *els, changed)
+        }
         Rvalue::Call { .. } | Rvalue::Havoc => Ok(()),
     }
 }
@@ -805,6 +810,11 @@ impl Explorer<'_> {
                     Ty::Int(ty) => Ok(Term::wrap(*ty, a)),
                 }
             }
+            Rvalue::Ite { cond, then, els } => Ok(Term::ite(
+                Self::operand(*cond, st)?,
+                Self::operand(*then, st)?,
+                Self::operand(*els, st)?,
+            )),
             Rvalue::Call { func, .. } => Err(Unsupported(format!(
                 "calls to `{func}`: function calls are not verified yet"
             ))),
@@ -1096,6 +1106,12 @@ mod tests {
                 (Val::Int(a), Ty::Int(t)) => Val::Int(wrap(*t, a)),
                 _ => panic!("unexpected cast"),
             },
+            Rvalue::Ite { cond, then, els } => {
+                let Val::Bool(c) = value(store, *cond) else {
+                    return Err("a non-bool condition".into());
+                };
+                value(store, if c { *then } else { *els })
+            }
             Rvalue::Call { .. } | Rvalue::Havoc => panic!("the tests use no calls"),
         })
     }
@@ -1221,6 +1237,63 @@ mod tests {
             "fn g(x: i8) -> i8 { if x > 0 { assert!(x != 3); x } else { -x } }",
             &[ints(-128, 127)],
             &Options::default(),
+        );
+    }
+
+    #[test]
+    fn array_reads_match_concrete_including_bounds() {
+        // The index runs past the length, so the bounds check fails there.
+        assert_equivalent(
+            "fn g(a: [i8; 3], i: usize) -> i8 { a[i] }",
+            &[ints(-2, 2), ints(-2, 2), ints(-2, 2), ints(0, 4)],
+            &Options::default(),
+        );
+    }
+
+    #[test]
+    fn array_writes_match_concrete_including_bounds() {
+        assert_equivalent(
+            "fn g(i: usize, v: i8) -> i8 { let mut a = [0i8; 3]; a[i] = v; a[0] + a[1] + a[2] }",
+            &[ints(0, 4), ints(-2, 2)],
+            &Options::default(),
+        );
+    }
+
+    #[test]
+    fn compound_element_assignment_matches_concrete() {
+        assert_equivalent(
+            "fn g(i: usize) -> i8 { let mut a = [1i8, 2, 3]; a[i] += 1; a[0] * 10 + a[2] }",
+            &[ints(0, 4)],
+            &Options::default(),
+        );
+    }
+
+    #[test]
+    fn array_len_and_copies_match_concrete() {
+        assert_equivalent(
+            "fn g(a: [i8; 2]) -> i8 { let mut b = a; b = [b[1], b[0]]; b[0] - b[1] + a.len() as i8 }",
+            &[ints(-2, 2), ints(-2, 2)],
+            &Options::default(),
+        );
+    }
+
+    #[test]
+    fn repeat_arrays_match_concrete() {
+        assert_equivalent(
+            "fn g(i: usize) -> bool { let a = [true; 2]; a[i] }",
+            &[ints(0, 3)],
+            &Options::default(),
+        );
+    }
+
+    #[test]
+    fn array_elements_are_checked_for_overflow() {
+        // `a[0] + a[1]` overflows i8 when both elements are large.
+        let set = generate("fn g(a: [i8; 2]) -> i8 { a[0] + a[1] }").expect("generates");
+        assert!(
+            set.vcs
+                .iter()
+                .any(|vc| matches!(vc.kind, VcKind::Overflow { .. }))
         );
     }
 

@@ -199,6 +199,12 @@ impl Machine<'_> {
                     _ => Err(Unsupported(format!("the method `{name}`"))),
                 }
             }
+            Rvalue::Ite { cond, then, els } => {
+                let Cv::Bool(c) = self.operand(*cond)? else {
+                    return Err(Unsupported("a non-bool condition".into()));
+                };
+                Ok(Ok(self.operand(if c { *then } else { *els })?))
+            }
             Rvalue::Cast { .. } | Rvalue::Call { .. } | Rvalue::Havoc => {
                 Err(Unsupported("a construct without a concrete meaning".into()))
             }

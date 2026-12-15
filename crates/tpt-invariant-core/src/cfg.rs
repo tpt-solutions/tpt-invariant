@@ -325,6 +325,16 @@ pub enum Rvalue {
     /// statement gets a fresh value. A call to a function with a contract
     /// lowers to this, followed by the contract's assumptions.
     Havoc,
+    /// `if cond { then } else { els }`, without a branch in the CFG. Fixed-size
+    /// arrays are lowered to scalars with this (element reads and writes).
+    Ite {
+        /// The `bool` condition.
+        cond: Operand,
+        /// The value when the condition holds.
+        then: Operand,
+        /// The value otherwise.
+        els: Operand,
+    },
 }
 
 /// A non-terminating statement.
@@ -526,6 +536,12 @@ impl Body {
             Rvalue::Cast { arg, to } => format!("{} as {to}", self.fmt_operand(arg)),
             Rvalue::Call { func, args } => format!("{func}({})", self.fmt_args(args)),
             Rvalue::Havoc => "havoc".to_owned(),
+            Rvalue::Ite { cond, then, els } => format!(
+                "if {} {{ {} }} else {{ {} }}",
+                self.fmt_operand(cond),
+                self.fmt_operand(then),
+                self.fmt_operand(els)
+            ),
         }
     }
 

@@ -129,6 +129,11 @@ fn malformed(body: &Body) -> Option<String> {
                         }
                         Rvalue::Call { args, .. } => ids.extend(args.iter().filter_map(local_of)),
                         Rvalue::Havoc => {}
+                        Rvalue::Ite { cond, then, els } => {
+                            ids.extend(local_of(cond));
+                            ids.extend(local_of(then));
+                            ids.extend(local_of(els));
+                        }
                     }
                     ids
                 }
