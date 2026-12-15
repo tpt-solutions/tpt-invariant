@@ -9,6 +9,9 @@ use std::process::{Command, Output};
 const CONTRACTS: &str = include_str!("../../tpt-invariant/examples/contracts.rs");
 /// The known-bug corpus, shared with `tpt-invariant`'s examples.
 const KNOWN_BUGS: &str = include_str!("../../tpt-invariant/examples/known_bugs.rs");
+/// The array corpus, shared with `tpt-invariant`'s examples.
+#[cfg(feature = "tpt-solver")]
+const ARRAYS: &str = include_str!("../../tpt-invariant/examples/arrays.rs");
 
 /// Writes a one-package crate named `name` whose `src/lib.rs` is `src`, and
 /// returns its directory.
@@ -155,6 +158,28 @@ fn stops_early: counterexample: assertion `invariant i < 10` may fail (at src/li
         &format!("    x = {add_ten_witness}\nfn quotient"),
     );
     assert_eq!(stdout(&output), expected);
+}
+
+/// Needs the engine backend: enumeration cannot search 64-bit indices.
+#[cfg(feature = "tpt-solver")]
+#[test]
+fn the_array_corpus_is_proven_and_refuted_as_documented() {
+    let dir = fixture("arrays_text", ARRAYS);
+    let output = check(&dir, &["--prove"]);
+    assert_eq!(code(&output), 1);
+    let text = stdout(&output);
+    assert!(text.contains("fn second: proven\n"), "{text}");
+    assert!(text.contains("fn length: proven\n"), "{text}");
+    assert!(
+        text.contains("fn at: counterexample: assertion `a[i] index in bounds, length 3` may fail"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "fn scribble: counterexample: assertion `a[i] index in bounds, length 4` may fail"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
