@@ -9,6 +9,11 @@ versions may contain breaking changes.
 ## [Unreleased]
 
 ### Added
+- Fixed-size arrays of integers and `bool` (`[T; N]`, up to 256 elements):
+  literals, `[e; N]`, indexing and element writes with a bounds check on each
+  access, `a.len()`, and whole-array `let` and assignment. Arrays are scalarised
+  in the lowering, with one new IR rvalue, `Rvalue::Ite`. The example corpus is
+  `crates/tpt-invariant/examples/arrays.rs`.
 - CFG IR (`tpt-invariant-core::cfg`) and `syn` lowering of free functions for the
   MVP subset (`tpt-invariant-core::lower`), with a DOT dump and span-accurate
   "not supported in the MVP subset" errors.

@@ -190,7 +190,7 @@ _Done in `tpt-solver` (local clone, master, uncommitted). Before, `Int` was pars
 
 ## Phase 12 — Post-MVP backlog (V2+)
 - [ ] MIR-based frontend for full fidelity (replace syn AST/CFG)
-- [ ] Arrays / slices / `Vec` indexing and bounds checks (array theory)
+- [~] Arrays / slices / `Vec` indexing and bounds checks (array theory). Fixed-size arrays of ints and `bool` (`[T; N]`, N <= 256) are done. Each element is a scalar local, and reads and writes are `Rvalue::Ite` chains, so no array theory was added to the solver. Example and tests: `examples/arrays.rs`, `symbolic::tests::array_*`, `cli.rs` (solver feature). Still open: slices, `Vec`, arrays as call arguments or results
 - [ ] Structs, enums, `match` over ADTs
 - [ ] Quantifiers (`forall` / `exists`) and ghost / pure functions
 - [ ] Non-linear arithmetic support

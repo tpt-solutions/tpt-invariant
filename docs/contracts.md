@@ -90,8 +90,31 @@ Supported: integers up to 64 bits, `bool`, `let` and `let mut`, assignment and
 compound assignment, `if`/`else`, `while`, `loop` with `break` and `continue`,
 `for` over integer ranges, `match` on integers and `bool`, `return`,
 `assert!`, `assert_eq!`, `assert_ne!`, `debug_assert!`, `unreachable!`,
-`panic!`, `as` casts between integers and `bool`, and the methods `abs`, `min`,
-`max`, `wrapping_add`, `wrapping_sub` and `wrapping_mul`.
+`panic!`, `as` casts between integers and `bool`, the methods `abs`, `min`,
+`max`, `wrapping_add`, `wrapping_sub` and `wrapping_mul`, and fixed-size arrays
+(see below).
+
+### Arrays
+
+A fixed-size array `[T; N]` of integers or `bool`, with `N` an integer literal
+from 1 to 256, may be a `let` binding, a parameter, or a local that is
+assigned to. Its elements are checked like any other locals.
+
+- Array literals `[a, b, c]` and repeat expressions `[e; N]` (in `let` and
+  assignment).
+- Reads `a[i]` and writes `a[i] = v`, and compound writes such as `a[i] += v`.
+  Each access asserts `i < N`, which is a verification failure when it does
+  not hold. The index is `usize`, as in Rust.
+- `a.len()`, which is the constant `N`.
+- Whole-array `let` and assignment from another array or a literal, copying the
+  elements.
+
+Arrays are not supported as call arguments, return values, or values in
+expressions such as `old(a)`, and `for` loops do not iterate over them. A
+parameter of array type is split into one parameter per element, named `a[0]`,
+`a[1]` and so on, so a counterexample lists each element. Element access is
+checked over the whole array, so a long array makes each query larger. This is
+why arrays are capped at 256 elements.
 
 ### Calls
 
@@ -126,8 +149,9 @@ is `unsupported`, and so is a call whose argument count does not match.
 
 Not yet supported, and reported as unsupported: generics, `const fn`, `async
 fn`, `unsafe fn`, `extern` functions, `self` methods (a method is checked only
-as an associated function, with no receiver), heap data (arrays,
-slices, `Vec`, structs, enums), and integers wider than 64 bits.
+as an associated function, with no receiver), heap data (slices, `Vec`,
+structs, enums), arrays longer than 256 elements, and integers wider than 64
+bits.
 
 The verdict for an unsupported function is `unsupported`, and it exits with
 code 2.

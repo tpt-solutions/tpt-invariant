@@ -230,6 +230,9 @@ Supported today, in the verifier's MVP subset:
 - short-circuit `&&` and `||`, and `as` casts between integers and `bool`;
 - `abs`, `min`, `max`, `wrapping_add`, `wrapping_sub` and `wrapping_mul`;
 - `assert!`, `assert_eq!`, `assert_ne!` (and `debug_` forms), `panic!` and `unreachable!`.
+- fixed-size arrays (`[T; N]`, up to 256 elements): literals, indexing with a
+  bounds check on every access, element writes, `len()`. Slices and `Vec` are not
+  supported yet.
 
 Arithmetic uses **debug semantics**: an overflow is a verification failure.
 `wrapping_*` operations are modelled exactly.
