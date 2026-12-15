@@ -23,8 +23,8 @@ tpt-solver = ["dep:tpt-solver-core", "dep:tpt-solver-check"]
 proc-macro2 = { workspace = true, features = ["span-locations"] }
 quote.workspace = true
 syn.workspace = true
-tpt-solver-core = { version = "0.1.0", git = "https://github.com/tpt-solutions/tpt-solver.git", rev = "ee43ba3", optional = true }
-tpt-solver-check = { version = "0.1.0", git = "https://github.com/tpt-solutions/tpt-solver.git", rev = "ee43ba3", optional = true }
+tpt-solver-core = { version = "0.1.0", git = "https://github.com/tpt-solutions/tpt-solver.git", rev = "863fba4", optional = true }
+tpt-solver-check = { version = "0.1.0", git = "https://github.com/tpt-solutions/tpt-solver.git", rev = "863fba4", optional = true }
 
 [lints]
 workspace = true

@@ -575,7 +575,7 @@ dependencies = [
 [[package]]
 name = "tpt-solver-check"
 version = "0.1.0"
-source = "git+https://github.com/tpt-solutions/tpt-solver.git?rev=ee43ba3#ee43ba357dd7d1f0e1ba531eaab420de58ab3786"
+source = "git+https://github.com/tpt-solutions/tpt-solver.git?rev=863fba4#863fba42c0583ff60e3a6d8b1682ef8ac7fcb3d1"
 dependencies = [
  "tpt-solver-core",
 ]
@@ -583,7 +583,7 @@ dependencies = [
 [[package]]
 name = "tpt-solver-core"
 version = "0.1.0"
-source = "git+https://github.com/tpt-solutions/tpt-solver.git?rev=ee43ba3#ee43ba357dd7d1f0e1ba531eaab420de58ab3786"
+source = "git+https://github.com/tpt-solutions/tpt-solver.git?rev=863fba4#863fba42c0583ff60e3a6d8b1682ef8ac7fcb3d1"
 
 [[package]]
 name = "trybuild"
